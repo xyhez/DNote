@@ -1,8 +1,8 @@
 #include "MarkdownTransfer.h"
 
+#include "NoteDocumentCore.h"
 #include "NoteStore.h"
-#include "Theme.h"
-#include "ui/NoteEditor.h"
+#include "theme/Theme.h"
 
 #include <QDir>
 #include <QFile>
@@ -439,7 +439,7 @@ void cleanupExportedAssets(const QStringList &createdFiles, const QStringList &c
         QDir().rmdir(*it);
 }
 
-void replaceSentinelImages(NoteEditor *editor, const QList<ImportedImage> &images)
+void replaceSentinelImages(NoteDocumentCore *editor, const QList<ImportedImage> &images)
 {
     if (!editor || images.isEmpty())
         return;
@@ -542,8 +542,9 @@ bool MarkdownTransfer::importFile(const QString &filePath, const QString &noteId
                           skipBrokenImages))
         return false;
 
-    NoteEditor editor;
-    editor.resize(Theme::NoteDefaultWidth, Theme::NoteDefaultHeight);
+    NoteDocumentCore editor;
+    editor.setPageWidth(Theme::NoteDefaultWidth);
+    editor.setViewportHeight(Theme::NoteDefaultHeight);
     editor.setNoteColor(NoteColor::Yellow);
     editor.loadMarkdown(processed);
     replaceSentinelImages(&editor, images);
@@ -609,8 +610,9 @@ bool MarkdownTransfer::exportNote(const Note &note, const QString &targetPath,
         return false;
     }
 
-    NoteEditor editor;
-    editor.resize(Theme::NoteDefaultWidth, Theme::NoteDefaultHeight);
+    NoteDocumentCore editor;
+    editor.setPageWidth(Theme::NoteDefaultWidth);
+    editor.setViewportHeight(Theme::NoteDefaultHeight);
     editor.setNoteColor(note.color, note.customColor);
     editor.loadHtml(note.contentHtml);
     QString markdown = editor.noteMarkdown();

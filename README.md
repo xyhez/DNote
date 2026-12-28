@@ -1,6 +1,6 @@
 # DNote
 
-DNote 是桌面便签应用 [DSticky](https://juejin.cn/post/7685559824034316339) 的跨平台复刻，支持 **Windows 10/11** 与 **Linux X11（DDE/SNI）**，使用 Qt 6 Widgets + C++17 编写。
+DNote 是桌面便签应用 [DSticky](https://juejin.cn/post/7685559824034316339) 的跨平台复刻，支持 **Windows 10/11** 与 **Linux X11（DDE/SNI）**，使用 Qt 6 QML/Quick 界面 + C++17 编写（QML 为唯一应用 UI；系统托盘 DBusMenu/QMenu 与原生文件对话框保留少量 Qt Widgets 平台设施）。
 
 - 便签数据默认全部保存在本机；
 - 可选通过自建 NoteServer 进行账号密码云同步；
@@ -165,9 +165,10 @@ DNote.exe / DNote
 
 - CMake 3.21+
 - C++17 编译器
-- Qt 6.5+（Windows 验证版本 Qt 6.7.3；需要 `Widgets Gui Core Network Sql Svg Test`）
-- Windows：MSVC 2022 64-bit；可选 **Inno Setup 6**（用于生成安装向导，找不到 `ISCC.exe` 时自动跳过安装包）
-- Linux：X11、DBus 开发库（CMake 会检查 `X11` 与 `DBus`），`dpkg-deb` / `desktop-file-validate`（打 deb 需要）
+- Qt 6.5+（Windows 验证版本 Qt 6.7.3；需要 `Widgets Gui Core Network Sql Svg Test Qml Quick`，其中 `Qml Quick` 为唯一应用 UI 必需，`Widgets` 仅用于托盘 DBusMenu/QMenu 与原生文件对话框等平台设施）
+- Linux 运行时 QML 模块：`qml6-module-qtquick`、`qml6-module-qtquick-effects`、`qml6-module-qtquick-layouts`、`qml6-module-qtquick-window`、`qml6-module-qtqml`、`qml6-module-qtqml-models`（deb 依赖已声明）
+- Windows：MSVC 2022 64-bit；可选 **Inno Setup 6**（用于生成安装向导，找不到 `ISCC.exe` 时自动跳过安装包）；打包时 `windeployqt --qmldir src/qml` 收集 QML 插件模块
+- Linux：X11、DBus 开发库（CMake 会检查 `X11` 与 `DBus`），`dpkg-deb` / `desktop-file-validate` / `binutils`（`strings -el` 资源断言，打 deb 需要）
 
 ### Linux 编译
 
@@ -197,7 +198,7 @@ cmake --build build-win --config Release --parallel
 
 ### 运行测试
 
-配置阶段会生成 `ctest` 测试（`tst_editor`、`tst_notemanager`、`tst_update` 等）。Linux 使用：
+配置阶段会生成 `ctest` 测试（核心测试、`tst_markdown_transfer`、`tst_qml_editor_item`、`tst_qml_integration` 等）。Linux 使用：
 
 ```bash
 QT_QPA_PLATFORM=offscreen ctest --test-dir build-release --output-on-failure
@@ -208,9 +209,9 @@ Windows 可直接运行需要的测试程序（确保 Qt 的 `bin` 在 `PATH` �
 ```powershell
 $env:QT_QPA_PLATFORM = "offscreen"
 $env:PATH = "F:\Qt6software\6.7.3\msvc2022_64\bin;$env:PATH"
-.\build-win-release\Release\tst_editor.exe
+.\build-win-release\Release\tst_qml_editor_item.exe
 .\build-win-release\Release\tst_update.exe
-.\build-win-release\Release\tst_notemanager.exe
+.\build-win-release\Release\tst_qml_integration.exe
 ```
 
 ### Linux 打包（deb）
@@ -222,9 +223,9 @@ $env:PATH = "F:\Qt6software\6.7.3\msvc2022_64\bin;$env:PATH"
 脚本流程：
 
 1. 解析 `CMakeLists.txt` 中的版本号；
-2. CMake Ninja Release 构建；
+2. CMake Ninja Release 构建（QML/Quick 为唯一应用 UI，不再提供旧 Widgets UI 回退开关）；
 3. `ctest`、构建 smoke 测试、`desktop-file-validate`；
-4. CPack 生成 `build-deb/dnote_<version>_<arch>.deb`；
+4. CPack 生成 `build-deb/dnote_<version>_<arch>.deb`（Debian 依赖包含 Qt Quick/QML 运行时模块）；
 5. 校验 deb 内版本号与 `--smoke-test`；
 6. 计算 SHA-256，输出更新清单 `dist/dnote_<version>_<arch>-update.json`。
 
@@ -269,7 +270,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\package-windows.ps1 `
 - 默认安装到当前用户目录 `%LOCALAPPDATA%\Programs\DNote`，**不需要管理员权限**；安装目录对当前用户可写，应用内自动更新可直接覆盖文件；
 - 安装向导为中文界面；创建开始菜单快捷方式、可选桌面快捷方式、卸载程序；
 - 卸载程序文件名为 `uninstall.exe` / `uninstall.dat`（不是默认的 `unins000.exe`），并同步更新 Windows“应用和功能”中的卸载命令；
-- `windeployqt` 收集 Qt 运行依赖并复制 MSVC 运行库；同时保留 `platforms/qoffscreen.dll` 供无头 smoke 检查；
+- `windeployqt` 以 `--qmldir src/qml` 收集 Qt 运行依赖与 QML/Quick 插件模块并复制 MSVC 运行库；同时保留 `platforms/qoffscreen.dll` 供无头 smoke 检查；
 - 安装包图标与可执行文件图标来自 `resources/icons/app/dnote.ico`（由 `dnote.svg` 生成的多尺寸 ico）。
 
 ---

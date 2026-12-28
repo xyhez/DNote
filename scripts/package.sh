@@ -39,6 +39,67 @@ check_dir="$(mktemp -d "${TMPDIR:-/tmp}/dnote-package-check.XXXXXX")"
 trap 'rm -rf "$check_dir"' EXIT
 dpkg-deb -x "$package" "$check_dir"
 
+package_listing="$(dpkg-deb -c "$package")"
+if grep -Eq 'usr/bin/(dnote-qml-probe|tst_)' <<<"$package_listing"; then
+    echo "package unexpectedly contains test/probe binaries" >&2
+    grep -E 'usr/bin/(dnote-qml-probe|tst_)' <<<"$package_listing" >&2
+    exit 1
+fi
+
+# Guard the source resource manifest and the packaged binary against removed
+# optional/test resources. rcc stores resource tree paths as UTF-16LE, so the
+# binary check must use `strings -el` (plain grep on the ELF is not reliable).
+if ! command -v strings >/dev/null 2>&1; then
+    echo "strings (binutils) is required for package resource checks" >&2
+    exit 1
+fi
+removed_resources=(
+    "icons/ui/file-markdown.svg"
+    "icons/lucide/align-center.svg"
+    "icons/lucide/align-left.svg"
+    "icons/lucide/align-right.svg"
+    "icons/lucide/archive.svg"
+    "icons/lucide/check.svg"
+    "icons/lucide/cloud.svg"
+    "icons/lucide/database.svg"
+    "icons/lucide/file-down.svg"
+    "icons/lucide/file-up.svg"
+    "icons/lucide/folder-open.svg"
+    "icons/lucide/grip.svg"
+    "icons/lucide/highlighter.svg"
+    "icons/lucide/keyboard.svg"
+    "icons/lucide/list-ordered.svg"
+    "icons/lucide/power.svg"
+    "icons/lucide/rotate-ccw.svg"
+    "icons/lucide/settings-2.svg"
+    "icons/lucide/sparkles.svg"
+    "icons/lucide/table-2.svg"
+    "icons/lucide/trash-2.svg"
+    "icons/lucide/x.svg"
+)
+for removed in "${removed_resources[@]}"; do
+    if grep -Fq "$removed" "$root/resources/dnote.qrc"; then
+        echo "resources/dnote.qrc still references removed resource: $removed" >&2
+        exit 1
+    fi
+done
+strings -el "$check_dir/usr/bin/DNote" > "$check_dir/dnote-utf16.strings"
+strings "$check_dir/usr/bin/DNote" > "$check_dir/dnote-plain.strings"
+for removed in "${removed_resources[@]}"; do
+    leaf="${removed##*/}"
+    leaf_pattern="${leaf//./\\.}"
+    if grep -Eq "(^|[^A-Za-z0-9_-])${leaf_pattern}($|[^A-Za-z0-9_.-])" \
+        "$check_dir/dnote-utf16.strings"; then
+        echo "packaged DNote binary still contains removed resource: $removed" >&2
+        exit 1
+    fi
+done
+if grep -Fq "ProbeWindow.qml" "$check_dir/dnote-plain.strings" \
+    || grep -Fq "ProbeWindow.qml" "$check_dir/dnote-utf16.strings"; then
+    echo "packaged DNote binary still contains probe QML: ProbeWindow.qml" >&2
+    exit 1
+fi
+
 actual_version="$(QT_QPA_PLATFORM=offscreen "$check_dir/usr/bin/DNote" --version 2>/dev/null | tail -n 1)"
 expected_version="DNote $version"
 if [[ "$actual_version" != "$expected_version" ]]; then

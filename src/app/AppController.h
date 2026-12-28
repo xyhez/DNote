@@ -5,6 +5,7 @@
 class GlobalHotkey;
 class NoteManager;
 class NoteStore;
+class QmlAppRuntime;
 class Settings;
 class TrayController;
 
@@ -42,6 +43,11 @@ public:
      */
     void showAbout();
 
+    /**
+     * @brief Returns the application QML runtime.
+     */
+    QmlAppRuntime *qmlRuntime() const { return m_qmlRuntime; }
+
 private:
     /**
      * @brief Stops and restarts global shortcuts with current settings.
@@ -51,6 +57,7 @@ private:
     NoteStore *m_store = nullptr;
     Settings *m_settings = nullptr;
     NoteManager *m_manager = nullptr;
+    QmlAppRuntime *m_qmlRuntime = nullptr;
     TrayController *m_tray = nullptr;
     GlobalHotkey *m_hotkey = nullptr;
     bool m_preferencesVisible = false;

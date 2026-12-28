@@ -1,5 +1,7 @@
 ﻿# TODO-联网更新
 
+> 历史阶段说明（Phase 4B/4C 后）：本文记录联网更新 Phase 1–3 的历史计划与验收记录。文中 `src/ui/PreferencesWindow.*`、`IconFactory`、`tst_notemanager` 已由 QML 重写 Phase 4B 删除；当前更新页 QML 位于 `src/qml/windows/preferences/UpdatePage.qml`，宿主/ViewModel 位于 `src/shell/preferences/`，测试覆盖现位于 `tst_qml_preferences`（更新页状态/信号）及 `tst_update`（服务/清单/下载/校验），集成流程由 `tst_qml_integration` 覆盖。历史条目保留原文，不再作为当前路径指引。
+
 ## 当前进度
 
 - 已完成：Phase 1、Phase 2、Phase 3（Phase 3.1 的 Windows 安装流程为静态检查，Linux 待实机回归）

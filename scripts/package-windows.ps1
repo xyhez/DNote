@@ -113,8 +113,10 @@ $deployArgs = @(
     "--no-translations",
     "--no-system-d3d-compiler",
     "--compiler-runtime",
-    $targetExe
+    "--qmldir",
+    (Join-Path $root "src\qml")
 )
+$deployArgs += $targetExe
 
 # windeployqt --compiler-runtime needs VCINSTALLDIR to locate the CRT; derive
 # it from vswhere when the script was not started from a VS developer shell.

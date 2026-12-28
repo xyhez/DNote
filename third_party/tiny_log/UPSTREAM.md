@@ -11,3 +11,7 @@
    `RotatingFileSink` destination in `src/util/Logging.cpp`.
 2. `CMakeLists.txt`: minimal library-only target (`tiny_log`, C++20) instead of
    the upstream test/benchmark build.
+3. `include/tiny_log/Logging.h`: `<format>` inclusion and the `LOG_*_FMT`
+   macros are guarded by `__has_include(<format>)` so GCC 12 (libstdc++ 12)
+   can build DNote, which does not call the formatting macros. Patched
+   2026-12-28; drop once the minimum compiler provides `<format>`.

@@ -1,6 +1,6 @@
 # DNote
 
-DNote 是桌面便签应用 [DSticky](https://juejin.cn/post/7685559824034316339) 的跨平台复刻，支持 Linux X11（X11/DDE）和 Windows 10/11，使用 Qt 6 Widgets + C++17 编写，数据默认保存在本机，并可选通过自建 NoteServer 用账号密码备份/恢复到云端。
+DNote 是桌面便签应用 [DSticky](https://juejin.cn/post/7685559824034316339) 的跨平台复刻，支持 Linux X11（X11/DDE）和 Windows 10/11，使用 Qt 6 QML/Quick 界面 + C++17 编写（QML 为唯一应用 UI；系统托盘 DBusMenu/QMenu 与原生文件对话框保留少量 Qt Widgets 平台设施），数据默认保存在本机，并可选通过自建 NoteServer 用账号密码备份/恢复到云端。
 
 ## 功能
 
@@ -42,11 +42,11 @@ cmake --build build -j"$(nproc)"
 ./build/DNote
 ```
 
-依赖：Qt 6.5+（Widgets、Gui、Core、DBus、Network、Sql、Svg、Test）及 QSQLITE 驱动、CMake 3.21+、Ninja、X11 开发库。
+依赖：Qt 6.5+（Widgets、Gui、Core、DBus、Network、Sql、Svg、Test、Qml、Quick）及 QSQLITE 驱动、CMake 3.21+、Ninja、X11 开发库。QML/Quick 为唯一应用 UI 必需；Widgets 仅保留给托盘 DBusMenu/QMenu 与原生文件对话框等平台设施。独立 QML 探针（`src/qml-probe/ProbeWindow.qml`，模块 URI `DNote.Probe`）只链接进 CMake 目标 `dnote-qml-probe`（`tst_qml_probe` 是运行 `dnote-qml-probe --smoke` 的 ctest 用例，不单独链接模块），不进入 `DNote.Ui` 生产模块或安装包；`-DDNOTE_BUILD_QML_PROBE=OFF` 可同时关闭该独立探针目标与 `tst_qml_probe`，不影响应用构建。Linux 运行时需要 QML 模块包 `qml6-module-qtquick`、`qml6-module-qtquick-effects`、`qml6-module-qtquick-layouts`、`qml6-module-qtquick-window`、`qml6-module-qtqml`、`qml6-module-qtqml-models`（deb 依赖已声明）。
 
 ### Windows
 
-依赖：MSVC 2022 64-bit、Qt 6.5+（Widgets、Gui、Core、Network、Sql、Svg、Test）及 QSQLITE 驱动、CMake 3.21+。Visual Studio 生成器或 Ninja 均可；Qt 路径需要显式传入，避免使用系统里残留的旧 `QTDIR`。
+依赖：MSVC 2022 64-bit、Qt 6.5+（Widgets、Gui、Core、Network、Sql、Svg、Test、Qml、Quick）及 QSQLITE 驱动、CMake 3.21+；QML/Quick 为唯一应用 UI 必需，Widgets 仅用于托盘与原生文件对话框等平台设施。Visual Studio 生成器或 Ninja 均可；Qt 路径需要显式传入，避免使用系统里残留的旧 `QTDIR`。Windows 打包由 `windeployqt --qmldir src/qml` 收集 QML 插件模块（QtQuick、QtQuick.Effects、QtQuick.Layouts 等）。
 
 ```powershell
 cmake -S . -B build-win -G "Visual Studio 17 2022" -A x64 -DCMAKE_PREFIX_PATH "<Qt>/msvc2022_64"
@@ -82,9 +82,9 @@ $env:QT_QPA_PLATFORM = "offscreen"
 ./scripts/package.sh
 ```
 
-脚本需要 `cmake`、`ninja`、`ctest`、`dpkg-deb` 和 `desktop-file-utils`（`desktop-file-validate`）。
+脚本需要 `cmake`、`ninja`、`ctest`、`dpkg-deb`、`desktop-file-utils`（`desktop-file-validate`）和 `binutils`（`strings -el` 用于校验包内不再包含已移除资源）。
 
-也可以手动执行最小打包流程：
+脚本配置并构建 QML 唯一应用 UI 版本，生成的 deb 声明 Qt Quick/QML 运行时模块依赖。也可以手动执行最小打包流程：
 
 ```bash
 cmake -S . -B build-deb -G Ninja -DCMAKE_BUILD_TYPE=Release
@@ -108,7 +108,7 @@ sudo apt install ./build-deb/dnote_<版本>_<架构>.deb
 powershell -ExecutionPolicy Bypass -File .\scripts\package-windows.ps1 -QtPrefix "<Qt>\msvc2022_64"
 ```
 
-脚本会执行 Release 配置、构建、完整 `ctest` 和 smoke 检查，然后通过 `windeployqt` 收集运行依赖并复制 MSVC 运行库，输出：
+脚本会执行 Release 配置、构建、完整 `ctest` 和 smoke 检查，然后通过 `windeployqt --qmldir src/qml` 收集运行依赖（含 QML/Quick 插件模块）并复制 MSVC 运行库，输出：
 
 - 便携目录：`dist/DNote-<版本>-windows-x64/`
 - 压缩包：`dist/DNote-<版本>-windows-x64.zip`

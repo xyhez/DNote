@@ -1,6 +1,6 @@
 #include "SmokeTest.h"
 
-#include "NoteEditor.h"
+#include "NoteDocumentCore.h"
 #include "NoteStore.h"
 #include "model/Note.h"
 
@@ -74,7 +74,7 @@ int run()
     if (!check(!imagePath.isEmpty() && QFile::exists(imagePath), "add image attachment"))
         return 1;
 
-    NoteEditor editor;
+    NoteDocumentCore editor;
     editor.loadHtml(note.contentHtml);
     if (!check(editor.toPlainText().contains(QStringLiteral("你好 DNote")), "editor html load"))
         return 1;

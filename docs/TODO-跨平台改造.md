@@ -1,5 +1,7 @@
 # TODO-跨平台改造
 
+> 历史阶段说明（Phase 4B/4C 后）：本文记录 2026-12-23 跨平台改造（`cross` 分支）的历史计划与验收记录。文中 `src/ui/*`、`tst_dock`、`tst_notemanager`、`tst_editor`、`tst_transfer` 等路径/目标已由 QML 重写 Phase 4B 删除；当前应用 UI 位于 `src/qml/`、`src/shell/`、`src/editor/`，测试为 `tst_qml_*`、`tst_markdown_transfer`、`tst_qml_integration`、核心不依赖 UI 的测试等。历史条目保留原文，不再作为当前路径或验收状态指引。
+
 ## 当前进度
 
 - 已完成：

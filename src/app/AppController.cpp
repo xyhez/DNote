@@ -1,24 +1,30 @@
 #include "AppController.h"
 
-#include "DNoteVersion.h"
 #include "NoteManager.h"
 #include "NoteStore.h"
+#include "QmlAppRuntime.h"
+#include "QmlDialogService.h"
 #include "Settings.h"
 #include "TrayController.h"
 #include "platform/GlobalHotkey.h"
 
 #include <QApplication>
 #include <QDebug>
-#include <QMessageBox>
+#include <QFileDialog>
 #include <QTimer>
 
 AppController::AppController(QObject *parent)
     : QObject(parent)
 {
+    m_qmlRuntime = new QmlAppRuntime(this);
 }
 
 AppController::~AppController()
 {
+    delete m_manager;
+    m_manager = nullptr;
+    delete m_qmlRuntime;
+    m_qmlRuntime = nullptr;
     if (m_hotkey) {
         m_hotkey->stop();
         delete m_hotkey;
@@ -29,9 +35,32 @@ AppController::~AppController()
 void AppController::start()
 {
     QApplication::setQuitOnLastWindowClosed(false);
+    if (m_qmlRuntime && m_qmlRuntime->dialogService()) {
+        // Native file pickers belong to the Widgets-linked app layer; the
+        // controller receives them through the injected dialog host only.
+        QmlDialogService *service = m_qmlRuntime->dialogService();
+        if (!service->hasOpenFileProvider()) {
+            service->setOpenFileProvider(
+                [](const QString &title, const QString &directory, const QString &filter) {
+                    return QFileDialog::getOpenFileName(nullptr, title, directory, filter);
+                });
+        }
+        if (!service->hasOpenFilesProvider()) {
+            service->setOpenFilesProvider(
+                [](const QString &title, const QString &directory, const QString &filter) {
+                    return QFileDialog::getOpenFileNames(nullptr, title, directory, filter);
+                });
+        }
+        if (!service->hasDirectoryProvider()) {
+            service->setDirectoryProvider(
+                [](const QString &title, const QString &directory) {
+                    return QFileDialog::getExistingDirectory(nullptr, title, directory);
+                });
+        }
+    }
     m_store = new NoteStore;
     m_settings = new Settings;
-    m_manager = new NoteManager(m_store, m_settings, this);
+    m_manager = new NoteManager(m_store, m_settings, this, QString(), m_qmlRuntime);
     connect(m_manager, &NoteManager::shortcutsChanged, this,
             [this](const QKeySequence &, const QKeySequence &, const QKeySequence &) {
                 if (!m_preferencesVisible)
@@ -104,9 +133,8 @@ void AppController::handleCommand(const QString &command)
 
 void AppController::showAbout()
 {
-    QMessageBox::about(nullptr, QStringLiteral("关于 DNote"),
-                       QStringLiteral("<h3>DNote %1</h3>"
-                                      "<p>DSticky 风格的跨平台桌面便签。</p>"
-                                      "<p>Qt 6 Widgets · 数据全部保存在本机。</p>")
-                           .arg(QStringLiteral(DNOTE_VERSION)));
+    if (m_qmlRuntime) {
+        m_qmlRuntime->showAbout();
+        return;
+    }
 }

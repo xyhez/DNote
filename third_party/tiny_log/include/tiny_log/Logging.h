@@ -1,6 +1,8 @@
 #pragma once
 
+#if __has_include(<format>)
 #include <format>
+#endif
 #include <memory>
 #include <sstream>
 #include <string>
@@ -155,8 +157,12 @@ inline void PrintWithLocation(Level level,
         ::logging::SourceLocation{__FILE__, __LINE__, __func__})
 
 
+#if __has_include(<format>)
 // ============================================================
 // 格式化宏（C++20 std::format）
+//
+// GCC 12 的 libstdc++ 尚未提供 <format>；此时跳过这些宏定义，
+// 未使用 LOG_*_FMT 的调用方仍可正常编译。
 //
 // 用法：
 //     LOG_INFO_FMT("user={} age={}", name, age);
@@ -231,4 +237,5 @@ inline void PrintWithLocation(Level level,
     (logger)->Print(::logging::Level::Critical, \
         std::format(fmt __VA_OPT__(,) __VA_ARGS__), \
         ::logging::SourceLocation{__FILE__, __LINE__, __func__})
+#endif
 

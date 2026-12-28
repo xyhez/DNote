@@ -3,8 +3,6 @@
 #include <QByteArray>
 #include <QGuiApplication>
 
-class QWidget;
-
 /**
  * @brief X11/KWin window-state helpers used by note windows.
  */

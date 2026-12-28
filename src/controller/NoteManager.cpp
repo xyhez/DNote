@@ -2,32 +2,21 @@
 
 #include "DNoteVersion.h"
 #include "AiController.h"
-#include "LibraryWindow.h"
-#include "DockRail.h"
-#include "ExportSelectionDialog.h"
 #include "MarkdownTransfer.h"
-#include "RecallWindow.h"
 #include "memory/MemoryExtractor.h"
 #include "memory/MemoryRecall.h"
 #include "memory/MemoryStore.h"
 #include "platform/Notification.h"
 #include "platform/update/UpdateInstaller.h"
-#include "NewNoteLocationDialog.h"
 #include "NoteStore.h"
-#include "NoteWindow.h"
-#include "PreferencesWindow.h"
 #include "ReminderScheduler.h"
 #include "Settings.h"
-#include "Theme.h"
-#include "Toast.h"
-#include "TransferProgressDialog.h"
 #include "sync/CloudSyncService.h"
 #include "update/UpdatePackageVerifier.h"
 #include "update/UpdateService.h"
 #include "update/VersionComparator.h"
 #include "util/Paths.h"
 
-#include <QApplication>
 #include <QCursor>
 #include <QDateTime>
 #include <QDebug>
@@ -35,12 +24,9 @@
 #include <QDir>
 #include <QDirIterator>
 #include <QFile>
-#include <QFileDialog>
 #include <QFileInfo>
 #include <QGuiApplication>
 #include <QImage>
-#include <QMessageBox>
-#include <QDialog>
 #include <QPointer>
 #include <QScreen>
 #include <QSet>
@@ -50,8 +36,44 @@
 #include <QUrl>
 
 #include <algorithm>
+#include <memory>
 
 namespace {
+
+void hideDockRailImmediately(NoteDockRailHost *rail)
+{
+    if (rail)
+        rail->hideImmediately();
+}
+
+bool hasVisibleSnapshotPixels(const QImage &image)
+{
+    if (image.isNull() || image.width() <= 0 || image.height() <= 0)
+        return false;
+    const QImage argb = image.format() == QImage::Format_ARGB32_Premultiplied
+        ? image
+        : image.convertToFormat(QImage::Format_ARGB32_Premultiplied);
+    for (int y = 0; y < argb.height(); ++y) {
+        const QRgb *line = reinterpret_cast<const QRgb *>(argb.constScanLine(y));
+        for (int x = 0; x < argb.width(); ++x) {
+            if (qAlpha(line[x]) > 0)
+                return true;
+        }
+    }
+    return false;
+}
+
+QImage grabNoteWindowSnapshot(NoteWindowHost *window)
+{
+    // Never yield to a nested event loop here: callers may hold note/window
+    // state across this call. A single non-yielding grab either returns a
+    // usable frame or an empty image; callers decide whether to retry async
+    // or skip the animation.
+    if (!window || !window->isVisible())
+        return QImage();
+    const QImage snapshot = window->grabWindowImage();
+    return hasVisibleSnapshotPixels(snapshot) ? snapshot : QImage();
+}
 
 // Copies editor/window-owned fields into the stored note. Dock, hidden and
 // library state stay owned by NoteManager so a stale window snapshot can never
@@ -86,10 +108,27 @@ bool hasEmptyStoreContent(const Note &note)
         && !html.contains(QStringLiteral("<hr"));
 }
 
+std::function<NoteUiRuntime *(QObject *)> &defaultUiRuntimeFactory()
+{
+    static std::function<NoteUiRuntime *(QObject *)> factory;
+    return factory;
+}
+
 } // namespace
+
+void NoteManager::setDefaultUiRuntimeFactory(std::function<NoteUiRuntime *(QObject *)> factory)
+{
+    defaultUiRuntimeFactory() = std::move(factory);
+}
 
 NoteManager::NoteManager(NoteStore *store, Settings *settings, QObject *parent,
                          const QString &cloudStatePath)
+    : NoteManager(store, settings, parent, cloudStatePath, nullptr)
+{
+}
+
+NoteManager::NoteManager(NoteStore *store, Settings *settings, QObject *parent,
+                         const QString &cloudStatePath, NoteUiRuntime *runtime)
     : QObject(parent)
     , m_store(store)
     , m_settings(settings)
@@ -102,6 +141,13 @@ NoteManager::NoteManager(NoteStore *store, Settings *settings, QObject *parent,
     , m_updateService(new UpdateService(this))
     , m_updateInstaller(createUpdateInstaller(this))
 {
+    if (runtime) {
+        m_uiRuntime = runtime;
+        m_ownsUiRuntime = false;
+    } else if (defaultUiRuntimeFactory()) {
+        m_uiRuntime = defaultUiRuntimeFactory()(this);
+        m_ownsUiRuntime = true;
+    }
     QString cloudLoadError;
     if (!m_cloudState->load(&m_cloudSettings, &cloudLoadError))
         qWarning() << "DNote: cloud sync state load failed:" << cloudLoadError;
@@ -189,11 +235,29 @@ NoteManager::~NoteManager()
         delete m_transferDialog;
         m_transferDialog = nullptr;
     }
-    for (DockRail *rail : m_dockRails) {
-        rail->hide();
+    clearMagicLampCaptures();
+    if (m_newNoteDialog) {
+        delete m_newNoteDialog;
+        m_newNoteDialog = nullptr;
+    }
+    if (m_exportSelectionDialog) {
+        delete m_exportSelectionDialog;
+        m_exportSelectionDialog = nullptr;
+    }
+    if (m_ownsUiRuntime && m_uiRuntime) {
+        delete m_uiRuntime;
+        m_uiRuntime = nullptr;
+    }
+    for (NoteDockRailHost *rail : m_dockRails) {
+        hideDockRailImmediately(rail);
         delete rail;
     }
     m_dockRails.clear();
+}
+
+NoteDialogHost *NoteManager::dialogHost() const
+{
+    return m_uiRuntime ? m_uiRuntime->dialogHost() : nullptr;
 }
 
 void NoteManager::load()
@@ -241,8 +305,8 @@ void NoteManager::load()
     }
     m_settings->setFirstRun(false);
 
-    m_toast = new Toast;
-    connect(m_toast, &Toast::undoClicked, this, [this] {
+    m_toast = m_uiRuntime->createToastHost(this);
+    connect(m_toast, &NoteToastHost::undoClicked, this, [this] {
         if (!m_lastStoredId.isEmpty()) {
             const QString id = m_lastStoredId;
             m_lastStoredId.clear();
@@ -362,7 +426,7 @@ QRect NoteManager::nextGeometry() const
         available = screen->availableGeometry();
     else if (QScreen *screen = QGuiApplication::primaryScreen())
         available = screen->availableGeometry();
-    const QSize size(Theme::NoteDefaultWidth, Theme::NoteDefaultHeight);
+    const QSize size = m_uiRuntime ? m_uiRuntime->defaultNoteSize() : QSize(520, 620);
     const int offset = (m_windows.size() % 8) * 24;
     QRect geometry(QPoint(0, 0), size);
     geometry.moveCenter(available.center() + QPoint(offset, offset));
@@ -391,7 +455,7 @@ void NoteManager::createNote(NoteColor color, const QString &location)
     note.geometry = nextGeometry();
     m_notes.append(note);
     saveNote(m_notes.last());
-    NoteWindow *window = createWindow(m_notes.last());
+    NoteWindowHost *window = createWindow(m_notes.last());
     window->show();
     window->raise();
     window->activateWindow();
@@ -404,84 +468,327 @@ void NoteManager::createNote(NoteColor color, const QString &location)
 
 void NoteManager::showNewNoteDialog(NoteColor color)
 {
-    if (m_cloudRestoreInProgress)
+    if (m_cloudRestoreInProgress) {
+        notifyCloudRestoreInProgress();
         return;
-    if (m_creatingNote)
+    }
+    if (m_creatingNote || m_newNoteDialog)
         return;
     m_creatingNote = true;
-    NewNoteLocationDialog dialog(m_notes, QApplication::activeWindow());
-    const bool accepted = dialog.exec() == QDialog::Accepted;
-    const QString location = dialog.selectedLocation();
-    m_creatingNote = false;
-    if (accepted)
-        createNote(color, location);
+    auto *dialog = m_uiRuntime->createNewNoteLocationDialogHost(m_notes, this);
+    m_newNoteDialog = dialog;
+    QPointer<NoteManager> self(this);
+    QPointer<NoteNewNoteDialogHost> dialogGuard(dialog);
+    connect(dialog, &NoteNewNoteDialogHost::finished, this,
+            [self, dialogGuard, color](bool accepted) {
+                if (!dialogGuard)
+                    return;
+                const QString location = dialogGuard->selectedLocation();
+                if (self && self->m_newNoteDialog == dialogGuard.data())
+                    self->m_newNoteDialog = nullptr;
+                dialogGuard->deleteLater();
+                if (!self)
+                    return;
+                self->m_creatingNote = false;
+                if (!accepted)
+                    return;
+                if (self->m_cloudRestoreInProgress) {
+                    self->notifyCloudRestoreInProgress();
+                    return;
+                }
+                self->createNote(color, location);
+            });
+    dialog->open();
 }
 
-NoteWindow *NoteManager::createWindow(Note &note)
+QString NoteManager::saveNoteAttachment(const QString &noteId, const QString &path)
 {
     if (m_cloudRestoreInProgress)
-        return nullptr;
-    if (NoteWindow *existing = m_windows.value(note.id)) {
-        existing->show();
-        existing->raise();
-        return existing;
+        return QString();
+    QString error;
+    const QString saved = m_store->addAttachment(noteId, path, &error);
+    if (!saved.isEmpty()) {
+        if (Note *stored = findNote(noteId))
+            stored->attachments.append(saved);
+    } else {
+        qWarning() << "DNote: attachment failed:" << error;
     }
-    auto *window = new NoteWindow(note);
+    return saved;
+}
+
+QString NoteManager::saveNoteImage(const QString &noteId, const QImage &image)
+{
+    if (m_cloudRestoreInProgress)
+        return QString();
+    QString error;
+    const QString saved = m_store->addImageAttachment(noteId, image, &error);
+    if (!saved.isEmpty()) {
+        if (Note *stored = findNote(noteId))
+            stored->attachments.append(saved);
+    } else {
+        qWarning() << "DNote: image save failed:" << error;
+    }
+    return saved;
+}
+
+void NoteManager::wireNoteWindow(NoteWindowHost *window, const QString &noteId)
+{
     window->setDefaultFontFamily(m_settings->defaultFontFamily());
     window->setAiController(m_aiController);
     window->setAiShortcuts(m_settings->aiTranslateShortcut(),
                            m_settings->aiExplainShortcut());
-    const QString noteId = note.id;
     window->setAttachmentFileSaver([this, noteId](const QString &path) {
-        if (m_cloudRestoreInProgress)
-            return QString();
-        QString error;
-        const QString saved = m_store->addAttachment(noteId, path, &error);
-        if (!saved.isEmpty()) {
-            if (Note *stored = findNote(noteId))
-                stored->attachments.append(saved);
-        } else {
-            qWarning() << "DNote: attachment failed:" << error;
-        }
-        return saved;
+        return saveNoteAttachment(noteId, path);
     });
     window->setImageSaver([this, noteId](const QImage &image) {
-        if (m_cloudRestoreInProgress)
-            return QString();
-        QString error;
-        const QString saved = m_store->addImageAttachment(noteId, image, &error);
-        if (!saved.isEmpty()) {
-            if (Note *stored = findNote(noteId))
-                stored->attachments.append(saved);
-        } else {
-            qWarning() << "DNote: image save failed:" << error;
-        }
-        return saved;
+        return saveNoteImage(noteId, image);
     });
-    connect(window, &NoteWindow::saveRequested, this, &NoteManager::onSaveRequested);
-    connect(window, &NoteWindow::manualSaveRequested, this,
+    connect(window, &NoteWindowHost::saveRequested, this, &NoteManager::onSaveRequested);
+    connect(window, &NoteWindowHost::manualSaveRequested, this,
             &NoteManager::onManualSaveRequested);
-    connect(window, &NoteWindow::hideRequested, this, &NoteManager::onHideRequested);
-    connect(window, &NoteWindow::storeRequested, this, &NoteManager::onStoreRequested);
-    connect(window, &NoteWindow::collapseRequested, this, &NoteManager::collapseNote);
-    connect(window, &NoteWindow::dragFinished, this, &NoteManager::onDragFinished);
-    connect(window, &NoteWindow::markdownCopied, this, [this, window] {
+    connect(window, &NoteWindowHost::hideRequested, this, &NoteManager::onHideRequested);
+    connect(window, &NoteWindowHost::storeRequested, this, &NoteManager::onStoreRequested);
+    connect(window, &NoteWindowHost::collapseRequested, this, &NoteManager::collapseNote);
+    connect(window, &NoteWindowHost::dragFinished, this, &NoteManager::onDragFinished);
+    connect(window, &NoteWindowHost::markdownCopied, this, [this, window] {
         if (!m_toast)
             return;
-        const QRect anchor = window->geometry().adjusted(
-            Theme::ShadowMargin, Theme::ShadowMargin,
-            -Theme::ShadowMargin, -Theme::ShadowMargin);
+        const int shadow = m_uiRuntime ? m_uiRuntime->shadowMargin() : 0;
+        const QRect anchor = window->geometry().adjusted(shadow, shadow, -shadow, -shadow);
         m_toast->showMessage(QStringLiteral("已复制markdown格式到粘贴板"), QString(), anchor);
     });
-    connect(window, &NoteWindow::newNoteRequested, this, [this] { showNewNoteDialog(); });
-    connect(window, &NoteWindow::reminderChanged, this, [this](const QString &id, const QDateTime &dateTime) {
-        if (Note *stored = findNote(id)) {
-            stored->reminderAt = dateTime;
-            stored->reminderFired = false;
-            saveNote(*stored);
-            updateReminders();
+    connect(window, &NoteWindowHost::newNoteRequested, this, [this] { showNewNoteDialog(); });
+    connect(window, &NoteWindowHost::reminderChanged, this,
+            [this](const QString &id, const QDateTime &dateTime) {
+                if (Note *stored = findNote(id)) {
+                    stored->reminderAt = dateTime;
+                    stored->reminderFired = false;
+                    saveNote(*stored);
+                    updateReminders();
+                }
+            });
+    wireQmlNoteWindow(window, noteId);
+}
+
+void NoteManager::wireQmlNoteWindow(NoteWindowHost *window, const QString &noteId)
+{
+    // NoteWindowHost owns the editor UI and emits these host-level
+    // requests for native file pickers, which are injected through the
+    // shared NoteDialogHost owned by the runtime.
+    QPointer<NoteManager> managerGuard(this);
+    QPointer<NoteWindowHost> windowGuard(window);
+    NoteDialogHost *dialogService = dialogHost();
+    if (!dialogService)
+        return;
+    connect(window, &NoteWindowHost::imageInsertRequested, this,
+            [managerGuard, windowGuard, dialogService, noteId] {
+                if (!managerGuard || !windowGuard)
+                    return;
+                windowGuard->beginExternalDialog();
+                auto dialogEnded = std::make_shared<bool>(false);
+                auto finishDialog = [windowGuard, dialogEnded]() {
+                    if (*dialogEnded)
+                        return;
+                    *dialogEnded = true;
+                    if (windowGuard)
+                        windowGuard->endExternalDialog();
+                };
+                dialogService->selectOpenFiles(
+                    QStringLiteral("插入图片"), QString(),
+                    QStringLiteral("图片 (*.png *.jpg *.jpeg *.webp *.gif)"),
+                    [managerGuard, windowGuard, noteId, finishDialog](const QStringList &paths) {
+                        finishDialog();
+                        if (!managerGuard || !windowGuard || paths.isEmpty())
+                            return;
+                        bool inserted = false;
+                        for (const QString &path : paths) {
+                            const QString saved =
+                                managerGuard->saveNoteAttachment(noteId, path);
+                            if (saved.isEmpty())
+                                continue;
+                            if (windowGuard->insertImagePath(saved))
+                                inserted = true;
+                        }
+                        if (inserted)
+                            windowGuard->flushSave();
+                    });
+                finishDialog();
+            });
+    connect(window, &NoteWindowHost::imageReplaceRequested, this,
+            [managerGuard, windowGuard, dialogService, noteId] {
+                if (!managerGuard || !windowGuard)
+                    return;
+                windowGuard->beginExternalDialog();
+                auto dialogEnded = std::make_shared<bool>(false);
+                auto finishDialog = [windowGuard, dialogEnded]() {
+                    if (*dialogEnded)
+                        return;
+                    *dialogEnded = true;
+                    if (windowGuard)
+                        windowGuard->endExternalDialog();
+                };
+                dialogService->selectOpenFile(
+                    QStringLiteral("替换图片"), QString(),
+                    QStringLiteral("图片 (*.png *.jpg *.jpeg *.webp *.gif)"),
+                    [managerGuard, windowGuard, noteId, finishDialog](const QString &path) {
+                        finishDialog();
+                        if (!managerGuard || !windowGuard || path.isEmpty())
+                            return;
+                        const QString saved =
+                            managerGuard->saveNoteAttachment(noteId, path);
+                        if (!saved.isEmpty() && windowGuard->replaceImagePath(saved))
+                            windowGuard->flushSave();
+                    });
+                finishDialog();
+            });
+    connect(window, &NoteWindowHost::linkActivated, this,
+            [](const QString &href) {
+                if (!href.isEmpty())
+                    QDesktopServices::openUrl(QUrl(href));
+            });
+}
+
+void NoteManager::cancelMagicLampCapture(const QString &id)
+{
+    QTimer *timer = m_magicLampCaptureTimers.take(id);
+    if (!timer)
+        return;
+    timer->stop();
+    timer->deleteLater();
+}
+
+void NoteManager::clearMagicLampCaptures()
+{
+    const QStringList ids = m_magicLampCaptureTimers.keys();
+    for (const QString &id : ids)
+        cancelMagicLampCapture(id);
+}
+
+void NoteManager::startExpandMagicLamp(NoteWindowHost *window, const QString &noteId,
+                                       const QRect &tabGlobalRect, DockEdge edge)
+{
+    if (!window || !tabGlobalRect.isValid() || !m_uiRuntime)
+        return;
+    cancelMagicLampCapture(noteId);
+    QTimer *timer = new QTimer(this);
+    timer->setSingleShot(true);
+    timer->setInterval(16);
+    m_magicLampCaptureTimers.insert(noteId, timer);
+    QPointer<NoteWindowHost> windowGuard(window);
+    auto attempts = std::make_shared<int>(0);
+    auto finished = std::make_shared<bool>(false);
+    auto isCurrent = [this, noteId, timer]() {
+        return m_magicLampCaptureTimers.value(noteId) == timer;
+    };
+    auto finishTimer = [this, noteId, timer, finished, isCurrent]() {
+        if (*finished)
+            return;
+        *finished = true;
+        if (isCurrent())
+            m_magicLampCaptureTimers.remove(noteId);
+        timer->stop();
+        timer->deleteLater();
+    };
+    auto windowReady = [this, noteId, windowGuard]() {
+        if (!windowGuard || !windowGuard->isVisible()
+            || !windowGuard->isViewVisible()
+            || m_windows.value(noteId) != windowGuard.data()) {
+            return false;
         }
-    });
+        const Note *current = findNote(noteId);
+        return current && !current->hidden && current->dockEdge == DockEdge::None;
+    };
+    auto attempt = [this, noteId, timer, windowGuard,
+                    tabGlobalRect, edge, attempts, isCurrent, finishTimer,
+                    windowReady]() {
+        if (!isCurrent())
+            return;
+        if (!windowReady()) {
+            finishTimer();
+            return;
+        }
+        if (!windowGuard->isViewExposed() && *attempts < 90) {
+            ++*attempts;
+            if (!isCurrent() || !windowReady()) {
+                finishTimer();
+                return;
+            }
+            timer->start();
+            return;
+        }
+        const QImage snapshot = grabNoteWindowSnapshot(windowGuard);
+        // Revalidate after the grab; platform grab implementations must not
+        // yield events, but keep the lifecycle guard explicit.
+        if (!isCurrent() || !windowReady()) {
+            finishTimer();
+            return;
+        }
+        if (!hasVisibleSnapshotPixels(snapshot) && *attempts < 90) {
+            ++*attempts;
+            if (!isCurrent() || !windowReady()) {
+                finishTimer();
+                return;
+            }
+            timer->start();
+            return;
+        }
+        const QRect windowRect = windowGuard->geometry();
+        const bool usable = !snapshot.isNull() && hasVisibleSnapshotPixels(snapshot)
+            && windowRect.isValid();
+        finishTimer();
+        if (!usable || !windowReady()) {
+            return;
+        }
+        NoteMagicLampHost *overlay = m_uiRuntime
+            ? m_uiRuntime->createMagicLampOverlayHost(snapshot, windowRect, tabGlobalRect,
+                                                      edge, this)
+            : nullptr;
+        if (!overlay)
+            return;
+        // Creating the overlay must not leave a stale animation if the window
+        // was hidden/destroyed or re-docked during setup.
+        if (!windowReady()) {
+            delete overlay;
+            return;
+        }
+        overlay->setReverse(true);
+        overlay->start();
+    };
+    connect(timer, &QTimer::timeout, this, attempt);
+    if (windowGuard) {
+        connect(window, &NoteWindowHost::viewFrameSwapped, timer,
+                [timer, isCurrent, attempt]() {
+                    if (timer->isActive() && isCurrent()) {
+                        timer->stop();
+                        attempt();
+                    }
+                });
+        connect(window, &NoteWindowHost::viewVisibleChanged, timer,
+                [timer, isCurrent, attempt](bool visible) {
+                    if (visible && timer->isActive() && isCurrent()) {
+                        timer->stop();
+                        attempt();
+                    }
+                });
+    }
+    timer->start();
+}
+
+NoteWindowHost *NoteManager::createWindow(Note &note)
+{
+    if (m_cloudRestoreInProgress)
+        return nullptr;
+    if (NoteWindowHost *existing = m_windows.value(note.id)) {
+        existing->show();
+        existing->raise();
+        return existing;
+    }
+    NoteWindowHost *window = m_uiRuntime
+        ? m_uiRuntime->createNoteWindowHost(note, this)
+        : nullptr;
+    if (!window)
+        return nullptr;
+    wireNoteWindow(window, note.id);
     m_windows.insert(note.id, window);
     window->show();
     return window;
@@ -499,7 +806,7 @@ void NoteManager::onSaveRequested(const Note &note)
     const bool saved = m_store->save(*stored, &error);
     if (!saved)
         qWarning() << "DNote: save failed:" << error;
-    if (NoteWindow *window = m_windows.value(note.id))
+    if (NoteWindowHost *window = m_windows.value(note.id))
         window->setSaveState(saved ? QStringLiteral("已保存") : QStringLiteral("保存失败"));
     if (m_preferencesWindow)
         m_preferencesWindow->updateLibraryNote(*stored);
@@ -511,7 +818,7 @@ void NoteManager::onManualSaveRequested(const QString &id)
 {
     if (m_cloudRestoreInProgress)
         return;
-    NoteWindow *window = m_windows.value(id);
+    NoteWindowHost *window = m_windows.value(id);
     if (!window)
         return;
     window->flushSave();
@@ -525,6 +832,7 @@ void NoteManager::onManualSaveRequested(const QString &id)
 
 void NoteManager::onHideRequested(const QString &id)
 {
+    cancelMagicLampCapture(id);
     if (m_cloudRestoreInProgress)
         return;
     Note *note = findNote(id);
@@ -557,7 +865,7 @@ void NoteManager::storeNote(const QString &id)
         closeWindow(id);
         return;
     }
-    if (NoteWindow *window = m_windows.value(id))
+    if (NoteWindowHost *window = m_windows.value(id))
         window->flushSave();
     // Re-find: the window flush above may have rewritten the stored note.
     note = findNote(id);
@@ -567,8 +875,7 @@ void NoteManager::storeNote(const QString &id)
     // of letting blank entries accumulate in the library list.
     if (hasEmptyStoreContent(*note)) {
         if (!deleteNotePermanently(id)) {
-            QMessageBox::warning(m_windows.value(id), QStringLiteral("删除失败"),
-                                 QStringLiteral("便签文件无法删除，请检查磁盘权限或空间。"));
+            warnDeleteFailed();
         }
         return;
     }
@@ -611,7 +918,7 @@ void NoteManager::viewLibraryNote(const QString &id)
         note->hidden = false;
         saveNote(*note);
     }
-    NoteWindow *window = m_windows.value(id);
+    NoteWindowHost *window = m_windows.value(id);
     if (!window)
         window = createWindow(*note);
     if (!window)
@@ -657,7 +964,7 @@ bool NoteManager::openNoteById(const QString &id)
             note->hidden = false;
             saveNote(*note);
         }
-        NoteWindow *window = m_windows.value(id);
+        NoteWindowHost *window = m_windows.value(id);
         if (!window)
             window = createWindow(*note);
         if (window) {
@@ -669,7 +976,7 @@ bool NoteManager::openNoteById(const QString &id)
         updateCounts();
         updateReminders();
     }
-    if (NoteWindow *window = m_windows.value(id)) {
+    if (NoteWindowHost *window = m_windows.value(id)) {
         window->show();
         window->raise();
         window->activateWindow();
@@ -682,14 +989,14 @@ void NoteManager::showRecall()
     if (m_cloudRestoreInProgress)
         return;
     if (!m_recallWindow) {
-        m_recallWindow = new RecallWindow;
-        connect(m_recallWindow, &RecallWindow::questionSubmitted, this,
+        m_recallWindow = m_uiRuntime->createRecallWindowHost(this);
+        connect(m_recallWindow, &NoteRecallHost::questionSubmitted, this,
                 &NoteManager::onRecallQuestion);
-        connect(m_recallWindow, &RecallWindow::cancelRequested, this, [this] {
+        connect(m_recallWindow, &NoteRecallHost::cancelRequested, this, [this] {
             if (m_memoryRecall)
                 m_memoryRecall->cancel();
         });
-        connect(m_recallWindow, &RecallWindow::openNoteRequested, this,
+        connect(m_recallWindow, &NoteRecallHost::openNoteRequested, this,
                 [this](const QString &id) { openNoteById(id); });
     }
     m_recallWindow->showWithFocus();
@@ -711,17 +1018,16 @@ void NoteManager::collapseNote(const QString &id)
     Note *note = findNote(id);
     if (!note || note->dockEdge != DockEdge::None)
         return;
-    NoteWindow *window = m_windows.value(id);
+    NoteWindowHost *window = m_windows.value(id);
 
+    const int shadow = m_uiRuntime ? m_uiRuntime->shadowMargin() : 0;
     QRect visual;
     QScreen *screen = nullptr;
     if (window) {
-        visual = window->geometry().adjusted(Theme::ShadowMargin, Theme::ShadowMargin,
-                                             -Theme::ShadowMargin, -Theme::ShadowMargin);
+        visual = window->geometry().adjusted(shadow, shadow, -shadow, -shadow);
         screen = QGuiApplication::screenAt(window->geometry().center());
     } else {
-        visual = note->geometry.adjusted(Theme::ShadowMargin, Theme::ShadowMargin,
-                                         -Theme::ShadowMargin, -Theme::ShadowMargin);
+        visual = note->geometry.adjusted(shadow, shadow, -shadow, -shadow);
         screen = QGuiApplication::screenAt(note->geometry.center());
     }
     if (!screen)
@@ -729,8 +1035,10 @@ void NoteManager::collapseNote(const QString &id)
     if (!screen)
         return;
     const QRect available = screen->availableGeometry();
-    const DockEdge edge = DockRail::edgeAt(
-        visual, visual.center(), available, std::max(available.width(), available.height()));
+    const DockEdge edge = m_uiRuntime
+        ? m_uiRuntime->dockEdgeAt(
+            visual, visual.center(), available, std::max(available.width(), available.height()))
+        : DockEdge::None;
     if (edge == DockEdge::None)
         return;
     dockNote(id, edge, screen->name());
@@ -766,9 +1074,59 @@ bool NoteManager::deleteNotePermanently(const QString &id)
     return true;
 }
 
-void NoteManager::confirmDelete(const QString &id, QWidget *parent)
+void NoteManager::warnDeleteFailed()
 {
-    NoteWindow *window = m_windows.value(id);
+    if (m_uiRuntime && dialogHost()) {
+        dialogHost()->warning(
+            QStringLiteral("删除失败"),
+            QStringLiteral("便签文件无法删除，请检查磁盘权限或空间。"));
+    }
+}
+
+void NoteManager::notifyCloudRestoreInProgress()
+{
+    if (!m_uiRuntime || !dialogHost())
+        return;
+    NoteDialogHost *service = dialogHost();
+    if (service->active() && service->kind() == QStringLiteral("information")
+        && service->title() == QStringLiteral("正在从云端恢复")) {
+        return;
+    }
+    service->information(QStringLiteral("正在从云端恢复"),
+                         QStringLiteral("云端恢复进行中，请稍后再试。"));
+}
+
+void NoteManager::cancelPendingConfirmDialogs()
+{
+    if (m_newNoteDialog) {
+        NoteNewNoteDialogHost *dialog = m_newNoteDialog;
+        m_newNoteDialog = nullptr;
+        m_creatingNote = false;
+        dialog->cancel();
+    }
+    if (m_exportSelectionDialog) {
+        NoteExportDialogHost *dialog = m_exportSelectionDialog;
+        m_exportSelectionDialog = nullptr;
+        dialog->cancel();
+    }
+    if (!m_deleteConfirmId.isEmpty()) {
+        const QString id = m_deleteConfirmId;
+        const int requestId = m_deleteConfirmRequestId;
+        NoteDialogHost *service = dialogHost();
+        if (service && service->active() && service->activeRequestId() == requestId)
+            service->cancel();
+        if (m_deleteConfirmId == id) {
+            m_deleteConfirmId.clear();
+            m_deleteConfirmRequestId = 0;
+        }
+    }
+}
+
+void NoteManager::confirmDelete(const QString &id)
+{
+    if (m_cloudRestoreInProgress || !m_deleteConfirmId.isEmpty())
+        return;
+    NoteWindowHost *window = m_windows.value(id);
     Note liveNote;
     if (window) {
         // The debounced save may not have reached disk yet; the delete
@@ -779,29 +1137,47 @@ void NoteManager::confirmDelete(const QString &id, QWidget *parent)
     const Note *stored = findNote(id);
     if (!stored)
         return;
-    const Note &note = window ? liveNote : *stored;
-    QPointer<QWidget> parentGuard(parent);
-    // An empty note has nothing to lose; only ask when text, images, tables or
-    // separators exist.
+    const Note note = window ? liveNote : *stored;
     if (requiresDeleteConfirmation(note)) {
-        const auto result = QMessageBox::question(parentGuard ? parentGuard.data() : nullptr,
-                                                  QStringLiteral("删除便签"),
-                                                  QStringLiteral("删除后无法恢复，确定删除这张便签吗？"),
-                                                  QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
-        if (result != QMessageBox::Yes)
+        NoteDialogHost *service = dialogHost();
+        if (!service || service->active())
             return;
+        const quint64 generation = m_stateGeneration;
+        m_deleteConfirmId = id;
+        m_deleteConfirmRequestId = 0;
+        QPointer<NoteManager> self(this);
+        const int requestId = service->confirm(
+            QStringLiteral("删除便签"),
+            QStringLiteral("删除后无法恢复，确定删除这张便签吗？"),
+            [self, id, generation](bool accepted) {
+                if (!self)
+                    return;
+                if (self->m_deleteConfirmId == id) {
+                    self->m_deleteConfirmId.clear();
+                    self->m_deleteConfirmRequestId = 0;
+                }
+                if (!accepted)
+                    return;
+                if (self->m_cloudRestoreInProgress || self->m_stateGeneration != generation)
+                    return;
+                if (!self->findNote(id))
+                    return;
+                if (!self->deleteNotePermanently(id))
+                    self->warnDeleteFailed();
+            });
+        if (m_deleteConfirmId == id)
+            m_deleteConfirmRequestId = requestId;
+        return;
     }
 
-    if (!deleteNotePermanently(id)) {
-        QMessageBox::warning(parentGuard ? parentGuard.data() : nullptr,
-                             QStringLiteral("删除失败"),
-                             QStringLiteral("便签文件无法删除，请检查磁盘权限或空间。"));
-    }
+    if (!deleteNotePermanently(id))
+        warnDeleteFailed();
 }
 
 void NoteManager::closeWindow(const QString &id, bool allowClose)
 {
-    NoteWindow *window = m_windows.take(id);
+    cancelMagicLampCapture(id);
+    NoteWindowHost *window = m_windows.take(id);
     if (!window)
         return;
     window->setAllowClose(allowClose);
@@ -837,7 +1213,7 @@ void NoteManager::showAll()
         if (note.dockEdge != DockEdge::None)
             continue; // docked notes reappear through their rail tab
         if (note.inLibrary) {
-            if (NoteWindow *window = m_windows.value(note.id))
+            if (NoteWindowHost *window = m_windows.value(note.id))
                 window->show();
             continue;
         }
@@ -851,6 +1227,7 @@ void NoteManager::hideAll()
 {
     if (m_cloudRestoreInProgress)
         return;
+    clearMagicLampCaptures();
     for (Note &note : m_notes) {
         if (!note.inLibrary || note.dockEdge != DockEdge::None) {
             if (!note.hidden) {
@@ -858,7 +1235,7 @@ void NoteManager::hideAll()
                 saveNote(note);
             }
         }
-        if (NoteWindow *window = m_windows.value(note.id))
+        if (NoteWindowHost *window = m_windows.value(note.id))
             window->hide();
     }
     rebuildDockRails();
@@ -870,7 +1247,7 @@ void NoteManager::toggleNotes()
     if (m_cloudRestoreInProgress)
         return;
     bool anyVisible = false;
-    for (NoteWindow *window : m_windows) {
+    for (NoteWindowHost *window : m_windows) {
         if (window->isVisible()) {
             anyVisible = true;
             break;
@@ -903,18 +1280,18 @@ void NoteManager::showLibrary()
 void NoteManager::showPreferences()
 {
     if (!m_preferencesWindow) {
-        m_preferencesWindow = new PreferencesWindow;
+        m_preferencesWindow = m_uiRuntime->createPreferencesWindowHost(this);
         m_preferencesWindow->setShortcuts(m_settings->newShortcut(),
                                           m_settings->showAllShortcut(),
                                           m_settings->hideAllShortcut());
-        connect(m_preferencesWindow, &PreferencesWindow::shortcutsChanged, this,
+        connect(m_preferencesWindow, &NotePreferencesHost::shortcutsChanged, this,
                 [this](const QKeySequence &newShortcut, const QKeySequence &showAll, const QKeySequence &hideAll) {
                     m_settings->setNewShortcut(newShortcut);
                     m_settings->setShowAllShortcut(showAll);
                     m_settings->setHideAllShortcut(hideAll);
                     emit shortcutsChanged(newShortcut, showAll, hideAll);
                 });
-        connect(m_preferencesWindow, &PreferencesWindow::restoreDefaultsRequested, this, [this] {
+        connect(m_preferencesWindow, &NotePreferencesHost::restoreDefaultsRequested, this, [this] {
             m_settings->restoreShortcutDefaults();
             const QKeySequence newShortcut(QStringLiteral("Alt+1"));
             const QKeySequence showAll(QStringLiteral("Alt+2"));
@@ -926,23 +1303,23 @@ void NoteManager::showPreferences()
             m_preferencesWindow->setAiShortcuts(aiTranslate, aiExplain);
             m_preferencesWindow->setRecallShortcut(recall);
             m_preferencesWindow->setFeatureCenterShortcut(featureCenter);
-            for (NoteWindow *window : m_windows)
+            for (NoteWindowHost *window : m_windows)
                 window->setAiShortcuts(aiTranslate, aiExplain);
             emit shortcutsChanged(newShortcut, showAll, hideAll);
             emit recallShortcutChanged(recall);
             emit featureCenterShortcutChanged(featureCenter);
         });
-        connect(m_preferencesWindow, &PreferencesWindow::recallShortcutChanged, this,
+        connect(m_preferencesWindow, &NotePreferencesHost::recallShortcutChanged, this,
                 [this](const QKeySequence &shortcut) {
                     m_settings->setRecallShortcut(shortcut);
                     emit recallShortcutChanged(shortcut);
                 });
-        connect(m_preferencesWindow, &PreferencesWindow::featureCenterShortcutChanged, this,
+        connect(m_preferencesWindow, &NotePreferencesHost::featureCenterShortcutChanged, this,
                 [this](const QKeySequence &shortcut) {
                     m_settings->setFeatureCenterShortcut(shortcut);
                     emit featureCenterShortcutChanged(shortcut);
                 });
-        connect(m_preferencesWindow, &PreferencesWindow::aiSelectionChanged, this,
+        connect(m_preferencesWindow, &NotePreferencesHost::aiSelectionChanged, this,
                 [this](const QString &provider, const QString &model) {
                     QString error;
                     if (!m_aiController->saveSelection(provider, model, &error)) {
@@ -954,73 +1331,73 @@ void NoteManager::showPreferences()
                         QStringLiteral("只读读取 OpenCode 配置；切换后立即保存所选 "
                                        "provider/model，Key 不由 DNote 保存。"));
                 });
-        connect(m_preferencesWindow, &PreferencesWindow::aiShortcutsChanged, this,
+        connect(m_preferencesWindow, &NotePreferencesHost::aiShortcutsChanged, this,
                 [this](const QKeySequence &translate, const QKeySequence &explain) {
                     m_settings->setAiTranslateShortcut(translate);
                     m_settings->setAiExplainShortcut(explain);
-                    for (NoteWindow *window : m_windows)
+                    for (NoteWindowHost *window : m_windows)
                         window->setAiShortcuts(translate, explain);
                 });
-        connect(m_preferencesWindow, &PreferencesWindow::openDataDirRequested, this, [] {
+        connect(m_preferencesWindow, &NotePreferencesHost::openDataDirRequested, this, [] {
             QDesktopServices::openUrl(QUrl::fromLocalFile(Paths::dataRoot()));
         });
-        connect(m_preferencesWindow, &PreferencesWindow::dockAtEdgesChanged, this, [this](bool enabled) {
+        connect(m_preferencesWindow, &NotePreferencesHost::dockAtEdgesChanged, this, [this](bool enabled) {
             m_settings->setDockAtEdges(enabled);
         });
-        connect(m_preferencesWindow, &PreferencesWindow::defaultFontFamilyChanged, this,
+        connect(m_preferencesWindow, &NotePreferencesHost::defaultFontFamilyChanged, this,
                 [this](const QString &family) {
                     m_settings->setDefaultFontFamily(family);
-                    for (NoteWindow *window : m_windows)
+                    for (NoteWindowHost *window : m_windows)
                         window->setDefaultFontFamily(family);
                 });
-        connect(m_preferencesWindow, &PreferencesWindow::visibilityChanged, this,
+        connect(m_preferencesWindow, &NotePreferencesHost::visibilityChanged, this,
                 &NoteManager::preferencesVisibilityChanged);
-        connect(m_preferencesWindow, &PreferencesWindow::memoryEnabledChanged, this,
+        connect(m_preferencesWindow, &NotePreferencesHost::memoryEnabledChanged, this,
                 [this](bool enabled) {
                     m_settings->setMemoryEnabled(enabled);
                     if (!enabled && m_memoryExtractor)
                         m_memoryExtractor->cancelAll();
                     updateMemoryStatus();
                 });
-        connect(m_preferencesWindow, &PreferencesWindow::organizeMemoryRequested, this,
+        connect(m_preferencesWindow, &NotePreferencesHost::organizeMemoryRequested, this,
                 &NoteManager::organizeMemories);
-        connect(m_preferencesWindow, &PreferencesWindow::cloudLoginRequested, this,
+        connect(m_preferencesWindow, &NotePreferencesHost::cloudLoginRequested, this,
                 [this](const QString &serverUrl, const QString &username,
                        const QString &password) {
                     cloudLogin(serverUrl, username, password, false);
                 });
-        connect(m_preferencesWindow, &PreferencesWindow::cloudRegisterRequested, this,
+        connect(m_preferencesWindow, &NotePreferencesHost::cloudRegisterRequested, this,
                 [this](const QString &serverUrl, const QString &username,
                        const QString &password) {
                     cloudLogin(serverUrl, username, password, true);
                 });
-        connect(m_preferencesWindow, &PreferencesWindow::cloudLogoutRequested, this,
+        connect(m_preferencesWindow, &NotePreferencesHost::cloudLogoutRequested, this,
                 &NoteManager::cloudLogout);
-        connect(m_preferencesWindow, &PreferencesWindow::cloudUploadRequested, this,
+        connect(m_preferencesWindow, &NotePreferencesHost::cloudUploadRequested, this,
                 [this] { cloudUpload(false); });
-        connect(m_preferencesWindow, &PreferencesWindow::cloudRestoreRequested, this,
+        connect(m_preferencesWindow, &NotePreferencesHost::cloudRestoreRequested, this,
                 &NoteManager::cloudRestore);
-        connect(m_preferencesWindow, &PreferencesWindow::cloudCancelRequested, this, [this] {
+        connect(m_preferencesWindow, &NotePreferencesHost::cloudCancelRequested, this, [this] {
             if (m_cloudSync)
                 m_cloudSync->cancel();
             setCloudStatus(QStringLiteral("正在取消云端操作…"));
         });
-        connect(m_preferencesWindow, &PreferencesWindow::newNoteRequested, this, [this] {
+        connect(m_preferencesWindow, &NotePreferencesHost::newNoteRequested, this, [this] {
             if (m_preferencesWindow)
                 m_preferencesWindow->hide();
             showNewNoteDialog();
         });
-        connect(m_preferencesWindow, &PreferencesWindow::showAllRequested, this, [this] {
+        connect(m_preferencesWindow, &NotePreferencesHost::showAllRequested, this, [this] {
             if (m_preferencesWindow)
                 m_preferencesWindow->hide();
             showAll();
         });
-        connect(m_preferencesWindow, &PreferencesWindow::hideAllRequested, this, [this] {
+        connect(m_preferencesWindow, &NotePreferencesHost::hideAllRequested, this, [this] {
             if (m_preferencesWindow)
                 m_preferencesWindow->hide();
             hideAll();
         });
-        connect(m_preferencesWindow, &PreferencesWindow::libraryRequested, this, [this] {
+        connect(m_preferencesWindow, &NotePreferencesHost::libraryRequested, this, [this] {
             if (!m_preferencesWindow)
                 return;
             m_preferencesWindow->setLibraryNotes(libraryNotes());
@@ -1028,48 +1405,50 @@ void NoteManager::showPreferences()
             m_preferencesWindow->raise();
             m_preferencesWindow->activateWindow();
         });
-        connect(m_preferencesWindow, &PreferencesWindow::libraryViewRequested, this,
+        connect(m_preferencesWindow, &NotePreferencesHost::libraryViewRequested, this,
                 [this](const QString &id) { viewLibraryNote(id); });
-        connect(m_preferencesWindow, &PreferencesWindow::libraryDeleteRequested, this,
-                [this](const QString &id) { confirmDelete(id, m_preferencesWindow); });
-        connect(m_preferencesWindow, &PreferencesWindow::recallRequested, this, [this] {
+        connect(m_preferencesWindow, &NotePreferencesHost::libraryDeleteRequested, this,
+                [this](const QString &id) {
+                    confirmDelete(id);
+                });
+        connect(m_preferencesWindow, &NotePreferencesHost::recallRequested, this, [this] {
             if (m_preferencesWindow)
                 m_preferencesWindow->hide();
             showRecall();
         });
-        connect(m_preferencesWindow, &PreferencesWindow::importMarkdownRequested, this, [this] {
+        connect(m_preferencesWindow, &NotePreferencesHost::importMarkdownRequested, this, [this] {
             if (m_preferencesWindow)
                 m_preferencesWindow->hide();
             showImportMarkdownDialog();
         });
-        connect(m_preferencesWindow, &PreferencesWindow::importLibraryFolderRequested, this, [this] {
+        connect(m_preferencesWindow, &NotePreferencesHost::importLibraryFolderRequested, this, [this] {
             if (m_preferencesWindow)
                 m_preferencesWindow->hide();
             showImportLibraryFolderDialog();
         });
-        connect(m_preferencesWindow, &PreferencesWindow::exportMarkdownRequested, this, [this] {
+        connect(m_preferencesWindow, &NotePreferencesHost::exportMarkdownRequested, this, [this] {
             if (m_preferencesWindow)
                 m_preferencesWindow->hide();
             showExportMarkdownDialog();
         });
-        connect(m_preferencesWindow, &PreferencesWindow::quitRequested, this, [this] {
+        connect(m_preferencesWindow, &NotePreferencesHost::quitRequested, this, [this] {
             if (m_preferencesWindow)
                 m_preferencesWindow->hide();
             quit();
         });
-        connect(m_preferencesWindow, &PreferencesWindow::checkUpdateRequested, this,
+        connect(m_preferencesWindow, &NotePreferencesHost::checkUpdateRequested, this,
                 [this] { checkForUpdates(true); });
-        connect(m_preferencesWindow, &PreferencesWindow::downloadUpdateRequested, this,
+        connect(m_preferencesWindow, &NotePreferencesHost::downloadUpdateRequested, this,
                 &NoteManager::downloadUpdate);
-        connect(m_preferencesWindow, &PreferencesWindow::cancelUpdateDownloadRequested, this,
+        connect(m_preferencesWindow, &NotePreferencesHost::cancelUpdateDownloadRequested, this,
                 [this] {
                     if (m_updateService)
                         m_updateService->cancel();
                     setUpdateStatus(QStringLiteral("正在取消下载更新…"));
                 });
-        connect(m_preferencesWindow, &PreferencesWindow::installUpdateRequested, this,
+        connect(m_preferencesWindow, &NotePreferencesHost::installUpdateRequested, this,
                 &NoteManager::installUpdate);
-        connect(m_preferencesWindow, &PreferencesWindow::skipUpdateVersionRequested, this,
+        connect(m_preferencesWindow, &NotePreferencesHost::skipUpdateVersionRequested, this,
                 [this] {
                     if (m_availableUpdate.version.isEmpty())
                         return;
@@ -1083,7 +1462,7 @@ void NoteManager::showPreferences()
                                         .arg(skipped));
                     updateUpdateUi();
                 });
-        connect(m_preferencesWindow, &PreferencesWindow::updateAutoCheckChanged, this,
+        connect(m_preferencesWindow, &NotePreferencesHost::updateAutoCheckChanged, this,
                 [this](bool enabled) {
                     m_settings->setAutoCheckUpdates(enabled);
                 });
@@ -1359,22 +1738,30 @@ void NoteManager::installUpdate()
     QTimer::singleShot(300, this, [this] { quit(); });
 }
 
+void NoteManager::raiseTransferDialog()
+{
+    if (m_transferDialog)
+        m_transferDialog->raise();
+}
+
 void NoteManager::showImportMarkdownDialog()
 {
     if (m_cloudRestoreInProgress)
         return;
     if (m_transferDialog) {
-        m_transferDialog->raise();
-        m_transferDialog->activateWindow();
+        raiseTransferDialog();
         return;
     }
     const QString directory = QStandardPaths::writableLocation(
         QStandardPaths::DocumentsLocation);
-    const QStringList files = QFileDialog::getOpenFileNames(
-        nullptr, QStringLiteral("导入 Markdown"), directory,
-        QStringLiteral("Markdown 文件 (*.md *.markdown);;所有文件 (*)"));
-    if (!files.isEmpty())
-        importMarkdownFiles(files);
+    QPointer<NoteManager> self(this);
+    dialogHost()->selectOpenFiles(
+        QStringLiteral("导入 Markdown"), directory,
+        QStringLiteral("Markdown 文件 (*.md *.markdown);;所有文件 (*)"),
+        [self](const QStringList &files) {
+            if (self && !files.isEmpty())
+                self->importMarkdownFiles(files);
+        });
 }
 
 void NoteManager::showImportLibraryFolderDialog()
@@ -1382,16 +1769,18 @@ void NoteManager::showImportLibraryFolderDialog()
     if (m_cloudRestoreInProgress)
         return;
     if (m_transferDialog) {
-        m_transferDialog->raise();
-        m_transferDialog->activateWindow();
+        raiseTransferDialog();
         return;
     }
     const QString directory = QStandardPaths::writableLocation(
         QStandardPaths::DocumentsLocation);
-    const QString folder = QFileDialog::getExistingDirectory(
-        nullptr, QStringLiteral("导入文件夹到便签库"), directory);
-    if (!folder.isEmpty())
-        importMarkdownFolderToLibrary(folder);
+    QPointer<NoteManager> self(this);
+    dialogHost()->selectDirectory(
+        QStringLiteral("导入文件夹到便签库"), directory,
+        [self](const QString &folder) {
+            if (self && !folder.isEmpty())
+                self->importMarkdownFolderToLibrary(folder);
+        });
 }
 
 void NoteManager::importMarkdownFolderToLibrary(const QString &directory)
@@ -1401,14 +1790,14 @@ void NoteManager::importMarkdownFolderToLibrary(const QString &directory)
     if (directory.isEmpty())
         return;
     if (m_transferDialog) {
-        m_transferDialog->raise();
-        m_transferDialog->activateWindow();
+        raiseTransferDialog();
         return;
     }
     const QDir root(directory);
     if (!root.exists()) {
-        QMessageBox::warning(nullptr, QStringLiteral("导入失败"),
-                             QStringLiteral("文件夹不存在：%1").arg(directory));
+        dialogHost()->warning(
+            QStringLiteral("导入失败"),
+            QStringLiteral("文件夹不存在：%1").arg(directory));
         return;
     }
     QList<TransferJob> jobs;
@@ -1428,8 +1817,9 @@ void NoteManager::importMarkdownFolderToLibrary(const QString &directory)
         jobs.append(job);
     }
     if (jobs.isEmpty()) {
-        QMessageBox::information(nullptr, QStringLiteral("便签库"),
-                                 QStringLiteral("文件夹中没有找到 Markdown 文件。"));
+        dialogHost()->information(
+            QStringLiteral("便签库"),
+            QStringLiteral("文件夹中没有找到 Markdown 文件。"));
         return;
     }
     std::sort(jobs.begin(), jobs.end(), [](const TransferJob &left, const TransferJob &right) {
@@ -1438,16 +1828,35 @@ void NoteManager::importMarkdownFolderToLibrary(const QString &directory)
     beginTransfer(TransferDirection::ImportLibrary, jobs);
 }
 
+void NoteManager::chooseExportDirectory(const QStringList &noteIds)
+{
+    const QString directory = QStandardPaths::writableLocation(
+        QStandardPaths::DocumentsLocation);
+    QPointer<NoteManager> self(this);
+    dialogHost()->selectDirectory(
+        QStringLiteral("选择 Markdown 导出目录"), directory,
+        [self, noteIds](const QString &outputDir) {
+            if (self && !outputDir.isEmpty())
+                self->exportNotesToDirectory(noteIds, outputDir);
+        });
+}
+
 void NoteManager::showExportMarkdownDialog()
 {
     if (m_transferDialog) {
-        m_transferDialog->raise();
-        m_transferDialog->activateWindow();
+        raiseTransferDialog();
         return;
     }
+    if (m_exportSelectionDialog) {
+        if (m_exportSelectionDialog) {
+            m_exportSelectionDialog->raise();
+            return;
+        }
+    }
     if (m_notes.isEmpty()) {
-        QMessageBox::information(nullptr, QStringLiteral("导出便签"),
-                                 QStringLiteral("当前没有可导出的便签。"));
+        dialogHost()->information(
+            QStringLiteral("导出便签"),
+            QStringLiteral("当前没有可导出的便签。"));
         return;
     }
     QList<Note> selectable = m_notes;
@@ -1456,19 +1865,26 @@ void NoteManager::showExportMarkdownDialog()
             return left.updatedAt > right.updatedAt;
         return left.id < right.id;
     });
-    ExportSelectionDialog selection(selectable);
-    if (selection.exec() != QDialog::Accepted)
-        return;
-    const QStringList noteIds = selection.selectedNoteIds();
-    if (noteIds.isEmpty())
-        return;
-    const QString directory = QStandardPaths::writableLocation(
-        QStandardPaths::DocumentsLocation);
-    const QString outputDir = QFileDialog::getExistingDirectory(
-        nullptr, QStringLiteral("选择 Markdown 导出目录"), directory);
-    if (outputDir.isEmpty())
-        return;
-    exportNotesToDirectory(noteIds, outputDir);
+    auto *dialog = m_uiRuntime->createExportSelectionDialogHost(selectable, this);
+    m_exportSelectionDialog = dialog;
+    QPointer<NoteManager> self(this);
+    QPointer<NoteExportDialogHost> dialogGuard(dialog);
+    connect(dialog, &NoteExportDialogHost::finished, this,
+            [self, dialogGuard](bool accepted) {
+                if (!dialogGuard)
+                    return;
+                const QStringList noteIds = dialogGuard->selectedNoteIds();
+                // Run the directory provider (which may open a nested modal
+                // native dialog) before scheduling deleteLater so the host
+                // cannot be destroyed while its finished signal is emitting.
+                if (self && accepted && !noteIds.isEmpty())
+                    self->chooseExportDirectory(noteIds);
+                if (self && self->m_exportSelectionDialog == dialogGuard.data())
+                    self->m_exportSelectionDialog = nullptr;
+                if (dialogGuard)
+                    dialogGuard->deleteLater();
+            });
+    dialog->open();
 }
 
 void NoteManager::importMarkdownFiles(const QStringList &filePaths)
@@ -1478,8 +1894,7 @@ void NoteManager::importMarkdownFiles(const QStringList &filePaths)
     if (filePaths.isEmpty())
         return;
     if (m_transferDialog) {
-        m_transferDialog->raise();
-        m_transferDialog->activateWindow();
+        raiseTransferDialog();
         return;
     }
     QList<TransferJob> jobs;
@@ -1499,13 +1914,13 @@ void NoteManager::exportNotesToDirectory(const QStringList &noteIds, const QStri
     if (noteIds.isEmpty() || directory.isEmpty())
         return;
     if (m_transferDialog) {
-        m_transferDialog->raise();
-        m_transferDialog->activateWindow();
+        raiseTransferDialog();
         return;
     }
     if (!QDir().mkpath(directory)) {
-        QMessageBox::warning(nullptr, QStringLiteral("导出失败"),
-                             QStringLiteral("无法创建导出目录：%1").arg(directory));
+        dialogHost()->warning(
+            QStringLiteral("导出失败"),
+            QStringLiteral("无法创建导出目录：%1").arg(directory));
         return;
     }
     QSet<QString> usedNames;
@@ -1553,18 +1968,16 @@ void NoteManager::beginTransfer(TransferDirection direction, const QList<Transfe
     QStringList names;
     for (const TransferJob &job : jobs)
         names.append(job.displayName);
-    auto *dialog = new TransferProgressDialog(
-        direction == TransferDirection::Export
-            ? TransferProgressDialog::Kind::Export
-            : TransferProgressDialog::Kind::Import,
-        names);
+    auto *dialog = direction == TransferDirection::Export
+        ? m_uiRuntime->createExportProgressDialogHost(names, this)
+        : m_uiRuntime->createImportProgressDialogHost(names, this);
     m_transferDialog = dialog;
-    connect(dialog, &TransferProgressDialog::closeRequested, this, [this, dialog] {
+    connect(dialog, &NoteTransferProgressHost::closeRequested, this, [this, dialog] {
         if (m_transferDialog != dialog)
             return;
         cancelTransfer();
     });
-    connect(dialog, &TransferProgressDialog::viewRequested, this, [this, dialog] {
+    connect(dialog, &NoteTransferProgressHost::viewRequested, this, [this, dialog] {
         if (m_transferDialog != dialog)
             return;
         openTransferResult();
@@ -1574,9 +1987,7 @@ void NoteManager::beginTransfer(TransferDirection direction, const QList<Transfe
         m_transferPendingRow = -1;
         closeTransferDialog();
     });
-    dialog->show();
-    dialog->raise();
-    dialog->activateWindow();
+    dialog->open();
     m_transferTimer->start(0);
 }
 
@@ -1594,7 +2005,7 @@ void NoteManager::onTransferTimer()
     }
     const int row = m_transferNext;
     m_transferPendingRow = row;
-    m_transferDialog->setStatus(row, TransferProgressDialog::Status::Processing);
+    m_transferDialog->setStatus(row, NoteTransferStatus::Processing);
     m_transferTimer->start(0);
 }
 
@@ -1647,9 +2058,9 @@ void NoteManager::runTransferJob(int index)
     }
     if (m_transferDialog) {
         m_transferDialog->setStatus(index,
-                                   succeeded ? TransferProgressDialog::Status::Success
-                                             : TransferProgressDialog::Status::Failed,
-                                   error);
+                                    succeeded ? NoteTransferStatus::Success
+                                              : NoteTransferStatus::Failed,
+                                    error);
     }
     m_transferNext = index + 1;
     if (m_transferTimer)
@@ -1674,9 +2085,10 @@ void NoteManager::closeTransferDialog()
 {
     if (!m_transferDialog)
         return;
-    TransferProgressDialog *dialog = m_transferDialog;
+    NoteTransferProgressHost *dialog = m_transferDialog;
     m_transferDialog = nullptr;
-    dialog->hide();
+    if (dialog)
+        dialog->hide();
     dialog->deleteLater();
 }
 
@@ -1689,7 +2101,7 @@ void NoteManager::openTransferResult()
             Note *note = findNote(id);
             if (!note)
                 continue;
-            NoteWindow *window = m_windows.value(id);
+            NoteWindowHost *window = m_windows.value(id);
             if (!window)
                 window = createWindow(*note);
             if (!window)
@@ -1787,7 +2199,7 @@ void NoteManager::rebuildDockRails()
     struct Build {
         DockEdge edge = DockEdge::None;
         QScreen *screen = nullptr;
-        QList<DockTab> tabs;
+        QList<NoteDockTab> tabs;
     };
     QHash<QString, Build> builds;
     for (const Note &note : m_notes) {
@@ -1808,22 +2220,21 @@ void NoteManager::rebuildDockRails()
             build.screen = screen;
             build.edge = note.dockEdge;
         }
-        DockTab tab;
+        NoteDockTab tab;
         tab.id = note.id;
         tab.title = note.displayTitle();
         QString preview = note.plainText.simplified();
         if (preview.size() > 500)
             preview = preview.left(500);
         tab.preview = preview;
-        const Theme::NotePalette palette = Theme::notePalette(note.color, note.customColor);
-        tab.paper = palette.paper;
-        tab.ink = palette.ink;
+        tab.color = note.color;
+        tab.customColor = note.customColor;
         build.tabs.append(tab);
     }
 
     for (auto it = m_dockRails.begin(); it != m_dockRails.end();) {
         if (!builds.contains(it.key())) {
-            it.value()->hide();
+            hideDockRailImmediately(it.value());
             it.value()->deleteLater();
             it = m_dockRails.erase(it);
         } else {
@@ -1832,25 +2243,34 @@ void NoteManager::rebuildDockRails()
     }
 
     for (auto it = builds.cbegin(); it != builds.cend(); ++it) {
-        DockRail *rail = m_dockRails.value(it.key());
+        NoteDockRailHost *rail = m_dockRails.value(it.key());
         if (!rail) {
-            rail = new DockRail(it.value().edge, it.value().screen->name());
+            rail = m_uiRuntime
+                ? m_uiRuntime->createDockRailHost(it.value().edge,
+                                                  it.value().screen->name(), this)
+                : nullptr;
+            if (!rail)
+                continue;
             m_dockRails.insert(it.key(), rail);
-            connect(rail, &DockRail::expandRequested, this, &NoteManager::expandDockedNote);
-            connect(rail, &DockRail::storeRequested, this, &NoteManager::storeNote);
-            connect(rail, &DockRail::deleteRequested, this, [this, rail](const QString &id) {
-                confirmDelete(id, rail);
+            connect(rail, &NoteDockRailHost::expandRequested, this, &NoteManager::expandDockedNote);
+            connect(rail, &NoteDockRailHost::storeRequested, this, &NoteManager::storeNote);
+            connect(rail, &NoteDockRailHost::deleteRequested, this, [this, rail](const QString &id) {
+                Q_UNUSED(rail);
+                confirmDelete(id);
             });
             const DockEdge fromEdge = it.value().edge;
             const QString fromScreen = it.value().screen->name();
-            connect(rail, &DockRail::moveRequested, this,
+            connect(rail, &NoteDockRailHost::moveRequested, this,
                     [this, fromEdge, fromScreen](DockEdge toEdge, const QString &toScreen) {
                         moveDockRail(fromEdge, fromScreen, toEdge, toScreen);
                     });
         }
         rail->setTabs(it.value().tabs);
-        rail->setGeometry(DockRail::railGeometry(it.value().screen->availableGeometry(),
-                                                 it.value().edge, it.value().tabs.size()));
+        rail->setGeometry(m_uiRuntime
+                              ? m_uiRuntime->dockRailGeometry(it.value().screen->availableGeometry(),
+                                                              it.value().edge,
+                                                              it.value().tabs.size())
+                              : QRect());
         rail->show();
         rail->raise();
     }
@@ -1865,13 +2285,14 @@ bool NoteManager::dockNote(const QString &id, DockEdge edge, const QString &scre
     Note *note = findNote(id);
     if (!note || note->hidden || note->dockEdge != DockEdge::None)
         return false;
+    cancelMagicLampCapture(id);
     // Keep a single capsule rail: when one already exists, collapse into it
     // regardless of the edge computed from the note position.
     DockEdge targetEdge = edge;
     QString targetScreen = screenName;
-    DockRail *anyRail = nullptr;
-    DockRail *sameScreenRail = nullptr;
-    for (DockRail *rail : m_dockRails) {
+    NoteDockRailHost *anyRail = nullptr;
+    NoteDockRailHost *sameScreenRail = nullptr;
+    for (NoteDockRailHost *rail : m_dockRails) {
         if (!rail)
             continue;
         if (!anyRail)
@@ -1883,22 +2304,73 @@ bool NoteManager::dockNote(const QString &id, DockEdge edge, const QString &scre
         if (rail->edge() == edge)
             break;
     }
-    DockRail *existingRail = sameScreenRail ? sameScreenRail : anyRail;
+    NoteDockRailHost *existingRail = sameScreenRail ? sameScreenRail : anyRail;
     if (existingRail) {
         targetEdge = existingRail->edge();
         targetScreen = existingRail->screenName();
     }
-    NoteWindow *window = m_windows.value(id);
-    if (window)
-        applyNoteSnapshot(*note, window->snapshot());
+    NoteWindowHost *window = m_windows.value(id);
+    QImage magicSnapshot;
+    QRect magicStart;
+    bool magicReady = false;
+    if (window) {
+        QPointer<NoteWindowHost> windowGuard(window);
+        // Snapshot before touching the raw Note*: even synchronous model
+        // access can emit save-related notifications, so re-find afterwards.
+        const Note liveSnapshot = windowGuard ? windowGuard->snapshot() : Note();
+        note = findNote(id);
+        if (!note || note->hidden || note->dockEdge != DockEdge::None
+            || !windowGuard || m_windows.value(id) != windowGuard.data()
+            || !windowGuard->isVisible()) {
+            return false;
+        }
+        applyNoteSnapshot(*note, liveSnapshot);
+        note = findNote(id);
+        if (!note || note->hidden || note->dockEdge != DockEdge::None
+            || !windowGuard || m_windows.value(id) != windowGuard.data()
+            || !windowGuard->isVisible()) {
+            return false;
+        }
+        magicStart = windowGuard->geometry();
+        // Single non-yielding grab. If the first frame is not ready, skip the
+        // collapse overlay instead of spinning a nested event loop.
+        magicSnapshot = grabNoteWindowSnapshot(windowGuard);
+        note = findNote(id);
+        window = m_windows.value(id);
+        if (!note || note->hidden || note->dockEdge != DockEdge::None
+            || !windowGuard || window != windowGuard.data()
+            || !windowGuard->isVisible()) {
+            return false;
+        }
+        magicReady = !magicSnapshot.isNull() && magicStart.isValid();
+    }
+    if (!note)
+        return false;
     note->dockEdge = targetEdge;
     note->dockScreen = targetScreen;
     note->hidden = false;
     if (window)
         closeWindow(id, false);
-    if (m_preferencesWindow)
-        m_preferencesWindow->updateLibraryNote(*note);
+    if (m_preferencesWindow) {
+        if (Note *updated = findNote(id))
+            m_preferencesWindow->updateLibraryNote(*updated);
+    }
     rebuildDockRails();
+    if (magicReady && m_uiRuntime) {
+        Note *docked = findNote(id);
+        if (docked && docked->dockEdge != DockEdge::None) {
+            const QString key = docked->dockScreen + QLatin1Char('|')
+                + dockEdgeToKey(docked->dockEdge);
+            NoteDockRailHost *rail = m_dockRails.value(key);
+            const QRect magicEnd = rail ? rail->tabGlobalRect(id) : QRect();
+            if (magicEnd.isValid()) {
+                auto *overlay = m_uiRuntime->createMagicLampOverlayHost(
+                    magicSnapshot, magicStart, magicEnd, docked->dockEdge, this);
+                if (overlay)
+                    overlay->start();
+            }
+        }
+    }
     return true;
 }
 
@@ -1909,15 +2381,26 @@ void NoteManager::expandDockedNote(const QString &id)
     Note *note = findNote(id);
     if (!note)
         return;
+    QRect magicTabRect;
+    DockEdge magicEdge = note->dockEdge;
+    if (magicEdge != DockEdge::None) {
+        const QString key = screenNameFor(*note) + QLatin1Char('|')
+            + dockEdgeToKey(magicEdge);
+        NoteDockRailHost *rail = m_dockRails.value(key);
+        if (rail)
+            magicTabRect = rail->tabGlobalRect(id);
+    }
     note->dockEdge = DockEdge::None;
     note->dockScreen.clear();
     note->hidden = false;
     saveNote(*note);
     rebuildDockRails();
-    NoteWindow *window = createWindow(*note);
-    window->show();
-    window->raise();
+    NoteWindowHost *window = createWindow(*note);
+    if (!window)
+        return;
     window->activateWindow();
+    if (magicTabRect.isValid())
+        startExpandMagicLamp(window, id, magicTabRect, magicEdge);
 }
 
 void NoteManager::onDragFinished(const QString &id, const QPoint &globalPosition)
@@ -1930,11 +2413,13 @@ void NoteManager::onDragFinished(const QString &id, const QPoint &globalPosition
     if (!screen)
         return;
     QRect visual;
-    if (NoteWindow *window = m_windows.value(id)) {
-        visual = window->geometry().adjusted(Theme::ShadowMargin, Theme::ShadowMargin,
-                                             -Theme::ShadowMargin, -Theme::ShadowMargin);
+    if (NoteWindowHost *window = m_windows.value(id)) {
+        const int shadow = m_uiRuntime ? m_uiRuntime->shadowMargin() : 0;
+        visual = window->geometry().adjusted(shadow, shadow, -shadow, -shadow);
     }
-    const DockEdge edge = DockRail::edgeAt(visual, globalPosition, screen->availableGeometry());
+    const DockEdge edge = m_uiRuntime
+        ? m_uiRuntime->dockEdgeAt(visual, globalPosition, screen->availableGeometry())
+        : DockEdge::None;
     if (edge != DockEdge::None)
         dockNote(id, edge, screen->name());
 }
@@ -1991,7 +2476,7 @@ void NoteManager::onReminderDue(const QString &id)
         note->dockScreen.clear();
         rebuildDockRails();
     }
-    NoteWindow *window = createWindow(*note);
+    NoteWindowHost *window = createWindow(*note);
     window->setReminder(note->reminderAt, true);
     window->show();
     window->raise();
@@ -2007,14 +2492,15 @@ void NoteManager::quit()
     if (m_quitting)
         return;
     m_quitting = true;
-    for (NoteWindow *window : m_windows) {
+    clearMagicLampCaptures();
+    for (NoteWindowHost *window : m_windows) {
         window->setAllowClose(true);
         window->flushSave();
         window->close();
     }
     m_windows.clear();
-    for (DockRail *rail : m_dockRails) {
-        rail->hide();
+    for (NoteDockRailHost *rail : m_dockRails) {
+        hideDockRailImmediately(rail);
         rail->deleteLater();
     }
     m_dockRails.clear();
@@ -2040,7 +2526,7 @@ void NoteManager::organizeMemories()
 {
     if (!m_settings->memoryEnabled() || !m_memoryExtractor)
         return;
-    for (NoteWindow *window : m_windows)
+    for (NoteWindowHost *window : m_windows)
         window->flushSave();
     m_memoryExtractor->extractNotes(m_notes);
     updateMemoryStatus();
@@ -2090,7 +2576,7 @@ void NoteManager::saveCloudSettings()
 void NoteManager::cloudLogin(const QString &serverUrl, const QString &username,
                              const QString &password, bool registerAccount)
 {
-    if (m_cloudBusy || !m_cloudSync)
+    if (m_cloudBusy || m_cloudConfirmPending || !m_cloudSync)
         return;
     if (serverUrl.trimmed().isEmpty() || username.trimmed().isEmpty() || password.isEmpty()) {
         setCloudStatus(QStringLiteral("请填写服务器地址、账号和密码。"));
@@ -2138,7 +2624,7 @@ void NoteManager::onCloudAuthFinished(const QString &action, bool ok,
 
 void NoteManager::cloudLogout()
 {
-    if (m_cloudBusy || !m_cloudSync)
+    if (m_cloudBusy || m_cloudConfirmPending || !m_cloudSync)
         return;
     if (!m_cloudSettings.hasToken()) {
         setCloudStatus(QStringLiteral("当前未登录云端账号。"));
@@ -2169,13 +2655,13 @@ void NoteManager::onCloudLogoutFinished(bool ok, const CloudError &error)
 
 void NoteManager::cloudUpload(bool overwrite)
 {
-    if (m_cloudBusy || !m_cloudSync)
+    if (m_cloudBusy || m_cloudConfirmPending || !m_cloudSync)
         return;
     if (!m_cloudSettings.hasToken()) {
         setCloudStatus(QStringLiteral("请先登录云端账号。"));
         return;
     }
-    for (NoteWindow *window : m_windows) {
+    for (NoteWindowHost *window : m_windows) {
         if (window)
             window->flushSave();
     }
@@ -2206,17 +2692,32 @@ void NoteManager::onCloudUploadFinished(bool ok, const CloudUploadResult &result
         return;
     }
     if (error.code == QLatin1String("revision_conflict") && !m_cloudLastUploadOverwrite) {
-        const QMessageBox::StandardButton answer = QMessageBox::question(
-            m_preferencesWindow, QStringLiteral("云端版本冲突"),
-            QStringLiteral("云端已有更新版本（版本 %1）。继续上传会用本地快照覆盖云端，确定继续吗？")
-                .arg(error.currentRevision),
-            QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
-        if (answer == QMessageBox::Yes) {
-            cloudUpload(true);
+        if (m_cloudConfirmPending)
             return;
-        }
-        setCloudStatus(QStringLiteral("已取消覆盖，云端版本保持为 %1。")
-                           .arg(error.currentRevision));
+        m_cloudConfirmPending = true;
+        const qint64 currentRevision = error.currentRevision;
+        QPointer<NoteManager> self(this);
+        dialogHost()->confirm(
+            QStringLiteral("云端版本冲突"),
+            QStringLiteral("云端已有更新版本（版本 %1）。继续上传会用本地快照覆盖云端，确定继续吗？")
+                .arg(currentRevision),
+            [self, currentRevision](bool accepted) {
+                if (!self)
+                    return;
+                self->m_cloudConfirmPending = false;
+                if (accepted) {
+                    if (self->m_cloudRestoreInProgress)
+                        return;
+                    if (!self->m_cloudSync || !self->m_cloudSettings.hasToken()) {
+                        self->setCloudStatus(QStringLiteral("请先登录云端账号。"));
+                        return;
+                    }
+                    self->cloudUpload(true);
+                    return;
+                }
+                self->setCloudStatus(QStringLiteral("已取消覆盖，云端版本保持为 %1。")
+                                         .arg(currentRevision));
+            });
         return;
     }
     setCloudStatus(QStringLiteral("上传失败：%1").arg(error.message));
@@ -2224,20 +2725,40 @@ void NoteManager::onCloudUploadFinished(bool ok, const CloudUploadResult &result
 
 void NoteManager::cloudRestore()
 {
-    if (m_cloudBusy || !m_cloudSync)
+    if (m_cloudBusy || m_cloudConfirmPending || !m_cloudSync)
         return;
     if (!m_cloudSettings.hasToken()) {
         setCloudStatus(QStringLiteral("请先登录云端账号。"));
         return;
     }
-    const QMessageBox::StandardButton answer = QMessageBox::question(
-        m_preferencesWindow, QStringLiteral("从云端恢复"),
+    m_cloudConfirmPending = true;
+    QPointer<NoteManager> self(this);
+    dialogHost()->confirm(
+        QStringLiteral("从云端恢复"),
         QStringLiteral("从云端恢复会用云端快照替换本地便签、整理好的记忆和图片附件；"
                        "当前本机数据会先备份到 backup/cloud-restore-*。确定继续吗？"),
-        QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
-    if (answer != QMessageBox::Yes)
-        return;
-    for (NoteWindow *window : m_windows) {
+        [self](bool accepted) {
+            if (!self)
+                return;
+            self->m_cloudConfirmPending = false;
+            if (!accepted)
+                return;
+            if (self->m_cloudRestoreInProgress || self->m_cloudBusy)
+                return;
+            if (!self->m_cloudSync || !self->m_cloudSettings.hasToken()) {
+                self->setCloudStatus(QStringLiteral("请先登录云端账号。"));
+                return;
+            }
+            self->performCloudRestore();
+        });
+}
+
+void NoteManager::performCloudRestore()
+{
+    ++m_stateGeneration;
+    cancelPendingConfirmDialogs();
+    clearMagicLampCaptures();
+    for (NoteWindowHost *window : m_windows) {
         if (window)
             window->flushSave();
     }
@@ -2251,10 +2772,10 @@ void NoteManager::cloudRestore()
     const QStringList openIds = m_windows.keys();
     for (const QString &id : openIds)
         closeWindow(id, false);
-    for (DockRail *rail : m_dockRails) {
+    for (NoteDockRailHost *rail : m_dockRails) {
         if (!rail)
             continue;
-        rail->hide();
+        hideDockRailImmediately(rail);
         rail->deleteLater();
     }
     m_dockRails.clear();
@@ -2294,13 +2815,14 @@ void NoteManager::onCloudRestoreFinished(bool ok, const CloudRestoreResult &resu
 void NoteManager::reloadAfterCloudRestore()
 {
     m_lastStoredId.clear();
+    clearMagicLampCaptures();
     const QStringList openIds = m_windows.keys();
     for (const QString &id : openIds)
         closeWindow(id, false);
-    for (DockRail *rail : m_dockRails) {
+    for (NoteDockRailHost *rail : m_dockRails) {
         if (!rail)
             continue;
-        rail->hide();
+        hideDockRailImmediately(rail);
         rail->deleteLater();
     }
     m_dockRails.clear();

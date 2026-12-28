@@ -9,9 +9,12 @@
 #include "app/AppController.h"
 #include "app/SingleInstance.h"
 #include "app/SmokeTest.h"
+#include "NoteEditorItem.h"
 #include "platform/Console.h"
 #include "platform/UserIdentity.h"
-#include "ui/Theme.h"
+#include "shell/QmlAppRuntime.h"
+#include "shell/note/QmlNoteWindowShell.h"
+#include "theme/Theme.h"
 #include "util/Logging.h"
 
 int main(int argc, char *argv[])
@@ -75,8 +78,32 @@ int main(int argc, char *argv[])
     else if (parser.isSet(quitOption))
         command = QStringLiteral("quit");
 
-    if (parser.isSet(smokeOption))
+    if (parser.isSet(smokeOption)) {
+        QmlAppRuntime runtime;
+        if (!runtime.modulesReady() || !runtime.loadErrors().isEmpty()) {
+            qWarning() << "DNote: QML runtime smoke failed:"
+                       << runtime.loadErrors().join(QStringLiteral("; "));
+            return 1;
+        }
+        Note smokeNote;
+        smokeNote.id = QStringLiteral("smoke-note");
+        smokeNote.contentHtml = QStringLiteral("<p>QML smoke</p>");
+        smokeNote.plainText = QStringLiteral("QML smoke");
+        QmlNoteWindowShell *shell = runtime.createNoteWindow(smokeNote);
+        const bool noteWindowOk = shell && shell->editor()
+            && shell->editor()->toPlainText().contains(QStringLiteral("QML smoke"))
+            && shell->loadErrors().isEmpty() && shell->warnings().isEmpty()
+            && shell->snapshot().plainText.contains(QStringLiteral("QML smoke"));
+        const QStringList shellErrors = shell ? shell->loadErrors() : QStringList();
+        delete shell;
+        if (!noteWindowOk || !runtime.loadErrors().isEmpty()) {
+            qWarning() << "DNote: QML note window smoke failed:"
+                       << runtime.loadErrors().join(QStringLiteral("; "))
+                       << shellErrors.join(QStringLiteral("; "));
+            return 1;
+        }
         return SmokeTest::run();
+    }
 
     const QString instanceKey = QStringLiteral("DNote-") + Platform::currentUserToken();
     SingleInstance instance(instanceKey);
