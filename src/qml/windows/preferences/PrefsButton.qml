@@ -5,6 +5,9 @@ Rectangle {
 
     property string text: ""
     property string glyph: ""
+    property string iconName: ""
+    property color iconColor: "#B8B8B8"
+    property int iconSize: 18
     property bool flat: false
     property bool selected: false
     property bool compact: false
@@ -28,15 +31,25 @@ Rectangle {
     radius: 8
     opacity: enabled ? 1.0 : 0.55
     color: !enabled ? (flat ? "transparent" : "#222222")
-         : (buttonMouse.pressed ? (flat ? "#1AFFFFFF" : "#3F3F3F")
-            : (buttonMouse.containsMouse ? (flat ? "#14FFFFFF" : "#363636")
+         : (buttonMouse.pressed ? (flat ? "#24FFFFFF" : "#3F3F3F")
+            : (buttonMouse.containsMouse ? (flat ? "#1AFFFFFF" : "#363636")
                : (selected ? "#1AFFFFFF" : (flat ? "transparent" : "#2B2B2B"))))
     border.width: flat ? 0 : 1
     border.color: enabled ? "#1FFFFFFF" : "#0DFFFFFF"
 
+    PrefsIcon {
+        objectName: "prefsButtonIcon"
+        anchors.centerIn: parent
+        visible: root.iconName.length > 0 && root.text.length === 0
+        iconName: root.iconName
+        color: !root.enabled ? "#6C6C6C" : root.iconColor
+        size: root.iconSize
+    }
+
     Text {
         id: label
         anchors.centerIn: parent
+        visible: root.iconName.length === 0 || root.text.length > 0
         text: (root.glyph.length > 0 && root.text.length > 0
                ? root.glyph + "  " + root.text
                : (root.glyph.length > 0 ? root.glyph : root.text))

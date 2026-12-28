@@ -242,6 +242,21 @@ qt_add_qml_module(dnote_qml
 )
 target_link_libraries(dnote_qml PUBLIC Qt6::Qml Qt6::Quick Qt6::Gui Qt6::Core)
 
+add_library(dnote_icon_image_provider STATIC
+    src/shell/note/NoteIconImageProvider.h
+    src/shell/note/NoteIconImageProvider.cpp
+)
+target_include_directories(dnote_icon_image_provider PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/shell/note
+)
+target_link_libraries(dnote_icon_image_provider PUBLIC
+    Qt6::Qml
+    Qt6::Quick
+    Qt6::Gui
+    Qt6::Core
+    Qt6::Svg
+)
+
 add_library(dnote_qml_shell STATIC
     src/shell/RecallViewModel.h
     src/shell/RecallViewModel.cpp
@@ -388,6 +403,10 @@ function(dnote_add_qml_submodule target uri qml_dir shell_dir test_name test_fil
         "${CMAKE_CURRENT_SOURCE_DIR}/${shell_dir}/*.cpp")
     file(GLOB shell_headers CONFIGURE_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/${shell_dir}/*.h")
+    # The note icon image provider is shared with the preferences window via
+    # the dedicated dnote_icon_image_provider library.
+    list(FILTER shell_sources EXCLUDE REGEX "[/\\\\]NoteIconImageProvider\\.cpp$")
+    list(FILTER shell_headers EXCLUDE REGEX "[/\\\\]NoteIconImageProvider\\.h$")
     add_library(${target}_shell STATIC ${shell_sources} ${shell_headers})
     target_include_directories(${target}_shell PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -436,7 +455,9 @@ target_link_libraries(dnote_qml_preferences_shell PUBLIC
     dnote_qml_library_shell
     dnote_qml_library
     dnote_qml_libraryplugin
+    dnote_icon_image_provider
 )
+target_sources(tst_qml_preferences PRIVATE resources/dnote.qrc)
 dnote_add_qml_submodule(
     dnote_qml_overlays
     DNote.Ui.Overlays
@@ -473,6 +494,7 @@ target_include_directories(dnote_qml_note_shell PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src/shell/overlays
 )
 target_link_libraries(dnote_qml_note_shell PUBLIC
+    dnote_icon_image_provider
     dnote_editor
     dnote_ai_controller
     dnote_ai

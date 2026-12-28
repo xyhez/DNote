@@ -72,7 +72,9 @@ Item {
                     height: 28
                     compact: true
                     flat: true
-                    glyph: "×"
+                    iconName: "x"
+                    iconColor: "#A0A0A0"
+                    iconSize: 16
                     tooltipText: qsTr("关闭")
                     onClicked: preferencesModel.requestClose()
                 }
@@ -88,54 +90,63 @@ Item {
                 PrefsNavButton {
                     objectName: "featureNavButton0"
                     text: qsTr("便签与操作")
+                    iconName: "plus"
                     checked: preferencesModel.currentPage === 0
                     onClicked: preferencesModel.setCurrentPage(0)
                 }
                 PrefsNavButton {
                     objectName: "featureNavButton1"
                     text: qsTr("便签库")
+                    iconName: "folder-open"
                     checked: preferencesModel.currentPage === 1
                     onClicked: preferencesModel.setCurrentPage(1)
                 }
                 PrefsNavButton {
                     objectName: "featureNavButton2"
                     text: qsTr("导入与导出")
+                    iconName: "markdown"
                     checked: preferencesModel.currentPage === 2
                     onClicked: preferencesModel.setCurrentPage(2)
                 }
                 PrefsNavButton {
                     objectName: "featureNavButton3"
                     text: qsTr("通用")
+                    iconName: "settings-2"
                     checked: preferencesModel.currentPage === 3
                     onClicked: preferencesModel.setCurrentPage(3)
                 }
                 PrefsNavButton {
                     objectName: "featureNavButton4"
                     text: qsTr("快捷键")
+                    iconName: "keyboard"
                     checked: preferencesModel.currentPage === 4
                     onClicked: preferencesModel.setCurrentPage(4)
                 }
                 PrefsNavButton {
                     objectName: "featureNavButton5"
                     text: qsTr("数据")
+                    iconName: "database"
                     checked: preferencesModel.currentPage === 5
                     onClicked: preferencesModel.setCurrentPage(5)
                 }
                 PrefsNavButton {
                     objectName: "featureNavButton6"
                     text: qsTr("AI 与记忆")
+                    iconName: "sparkles"
                     checked: preferencesModel.currentPage === 6
                     onClicked: preferencesModel.setCurrentPage(6)
                 }
                 PrefsNavButton {
                     objectName: "featureNavButton7"
                     text: qsTr("云同步")
+                    iconName: "cloud"
                     checked: preferencesModel.currentPage === 7
                     onClicked: preferencesModel.setCurrentPage(7)
                 }
                 PrefsNavButton {
                     objectName: "featureNavButton8"
                     text: qsTr("软件更新")
+                    iconName: "rotate-ccw"
                     checked: preferencesModel.currentPage === 8
                     onClicked: preferencesModel.setCurrentPage(8)
                 }
@@ -143,13 +154,14 @@ Item {
 
             Item {
                 id: sidebarFooter
+                objectName: "sidebarFooter"
                 anchors.left: parent.left
                 anchors.leftMargin: 16
                 anchors.right: parent.right
                 anchors.rightMargin: 16
                 anchors.bottom: parent.bottom
                 anchors.bottomMargin: 16
-                height: 60
+                height: 43
 
                 Rectangle {
                     id: footerSeparator
@@ -160,38 +172,47 @@ Item {
                     color: "#12FFFFFF"
                 }
 
-                Column {
-                    x: 6
-                    anchors.top: footerSeparator.bottom
-                    anchors.topMargin: 10
-                    spacing: 1
-
-                    Text {
-                        text: qsTr("DNote")
-                        color: "#F2F2F2"
-                        font.pixelSize: 13
-                        font.weight: Font.DemiBold
-                    }
-
-                    Text {
-                        text: preferencesModel.appVersion
-                        color: "#868686"
-                        font.pixelSize: 11
-                    }
-                }
-
-                PrefsButton {
-                    objectName: "quitButton"
+                Item {
+                    id: footerRow
+                    anchors.left: parent.left
                     anchors.right: parent.right
                     anchors.top: footerSeparator.bottom
-                    anchors.topMargin: 8
-                    width: 32
-                    height: 32
-                    compact: true
-                    flat: true
-                    glyph: "⏻"
-                    tooltipText: qsTr("退出 DNote")
-                    onClicked: preferencesModel.requestQuit()
+                    anchors.topMargin: 10
+                    anchors.bottom: parent.bottom
+
+                    Column {
+                        x: 6
+                        anchors.verticalCenter: parent.verticalCenter
+                        spacing: 1
+
+                        Text {
+                            text: qsTr("DNote")
+                            color: "#F2F2F2"
+                            font.pixelSize: 13
+                            font.weight: Font.DemiBold
+                        }
+
+                        Text {
+                            text: preferencesModel.appVersion
+                            color: "#868686"
+                            font.pixelSize: 11
+                        }
+                    }
+
+                    PrefsButton {
+                        objectName: "quitButton"
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: 32
+                        height: 32
+                        compact: true
+                        flat: true
+                        iconName: "power"
+                        iconColor: "#B8B8B8"
+                        iconSize: 18
+                        tooltipText: qsTr("退出 DNote")
+                        onClicked: preferencesModel.requestQuit()
+                    }
                 }
             }
         }

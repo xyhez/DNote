@@ -4,6 +4,7 @@ Rectangle {
     id: root
 
     property string text: ""
+    property string iconName: ""
     property bool checked: false
     signal clicked()
 
@@ -22,9 +23,20 @@ Rectangle {
             : (checked ? "#1AFFFFFF"
                : (navMouse.containsMouse ? "#0FFFFFFF" : "transparent")))
 
-    Text {
+    PrefsIcon {
+        objectName: "prefsNavIcon"
         anchors.left: parent.left
         anchors.leftMargin: 12
+        anchors.verticalCenter: parent.verticalCenter
+        visible: root.iconName.length > 0
+        iconName: root.iconName
+        color: !root.enabled ? "#6C6C6C" : "#B8B8B8"
+        size: 18
+    }
+
+    Text {
+        anchors.left: parent.left
+        anchors.leftMargin: root.iconName.length > 0 ? 34 : 12
         anchors.right: parent.right
         anchors.rightMargin: 10
         anchors.verticalCenter: parent.verticalCenter

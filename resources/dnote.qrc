@@ -10,12 +10,16 @@
     <file>icons/lucide/bold.svg</file>
     <file>icons/lucide/chevron-down.svg</file>
     <file>icons/lucide/circle-check.svg</file>
+    <file>icons/lucide/cloud.svg</file>
     <file>icons/lucide/code.svg</file>
     <file>icons/lucide/code-xml.svg</file>
+    <file>icons/lucide/database.svg</file>
     <file>icons/lucide/ellipsis.svg</file>
     <file>icons/lucide/eraser.svg</file>
+    <file>icons/lucide/folder-open.svg</file>
     <file>icons/lucide/image-plus.svg</file>
     <file>icons/lucide/italic.svg</file>
+    <file>icons/lucide/keyboard.svg</file>
     <file>icons/lucide/link-2.svg</file>
     <file>icons/lucide/list-checks.svg</file>
     <file>icons/lucide/list.svg</file>
@@ -25,9 +29,14 @@
     <file>icons/lucide/pin-off.svg</file>
     <file>icons/lucide/pin.svg</file>
     <file>icons/lucide/plus.svg</file>
+    <file>icons/lucide/power.svg</file>
     <file>icons/lucide/redo-2.svg</file>
+    <file>icons/lucide/rotate-ccw.svg</file>
+    <file>icons/lucide/settings-2.svg</file>
+    <file>icons/lucide/sparkles.svg</file>
     <file>icons/lucide/strikethrough.svg</file>
     <file>icons/lucide/underline.svg</file>
     <file>icons/lucide/undo-2.svg</file>
+    <file>icons/lucide/x.svg</file>
   </qresource>
 </RCC>

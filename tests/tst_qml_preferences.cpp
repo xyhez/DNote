@@ -6,6 +6,7 @@
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QDebug>
+#include <QFile>
 #include <QMetaObject>
 #include <QQmlContext>
 #include <QQuickItem>
@@ -53,6 +54,7 @@ class TestQmlPreferences : public QObject
 private slots:
     void loadsCleanlyAndExposesDom();
     void navigationAndActionSignals();
+    void sidebarIconsAndQuitButtonMatchLegacy();
     void shortcutSettersEditingAndValidation();
     void shortcutRealKeyRecording();
     void generalFontAndDockControls();
@@ -592,6 +594,68 @@ void TestQmlPreferences::navigationAndActionSignals()
     checkAction(QStringLiteral("actionImportFolderButton"), importFolderSpy);
     checkAction(QStringLiteral("actionExportMarkdownButton"), exportMarkdownSpy);
     checkAction(QStringLiteral("quitButton"), quitSpy);
+}
+
+void TestQmlPreferences::sidebarIconsAndQuitButtonMatchLegacy()
+{
+    WarningCapture capture;
+    QmlPreferencesWindow window;
+    window.show();
+    QCoreApplication::processEvents();
+    QTest::qWait(60);
+
+    const QStringList expectedIcons = {
+        QStringLiteral("plus"),
+        QStringLiteral("folder-open"),
+        QStringLiteral("markdown"),
+        QStringLiteral("settings-2"),
+        QStringLiteral("keyboard"),
+        QStringLiteral("database"),
+        QStringLiteral("sparkles"),
+        QStringLiteral("cloud"),
+        QStringLiteral("rotate-ccw"),
+    };
+    for (int index = 0; index < expectedIcons.size(); ++index) {
+        QObject *nav = findByObjectName(
+            window, QStringLiteral("featureNavButton%1").arg(index));
+        QVERIFY(nav);
+        QCOMPARE(nav->property("iconName").toString(), expectedIcons.at(index));
+        QObject *icon = nav->findChild<QObject *>(QStringLiteral("prefsNavIcon"));
+        QVERIFY2(icon, qPrintable(QString::number(index)));
+        QCOMPARE(icon->property("iconName").toString(), expectedIcons.at(index));
+        QObject *image = icon->findChild<QObject *>(QStringLiteral("prefsIconImage"));
+        QVERIFY2(image, qPrintable(QString::number(index)));
+        QTRY_COMPARE_WITH_TIMEOUT(image->property("status").toInt(), 1, 1000);
+        QVERIFY(QFile::exists(QStringLiteral(":/icons/lucide/%1.svg")
+                                  .arg(expectedIcons.at(index))));
+    }
+
+    QObject *quitButton = findByObjectName(window, QStringLiteral("quitButton"));
+    QVERIFY(quitButton);
+    QCOMPARE(quitButton->property("iconName").toString(), QStringLiteral("power"));
+    QCOMPARE(quitButton->property("width").toInt(), 32);
+    QCOMPARE(quitButton->property("height").toInt(), 32);
+    QVERIFY(quitButton->property("glyph").toString().isEmpty());
+    QObject *quitIcon = quitButton->findChild<QObject *>(
+        QStringLiteral("prefsButtonIcon"));
+    QVERIFY(quitIcon);
+    QObject *quitImage = quitIcon->findChild<QObject *>(
+        QStringLiteral("prefsIconImage"));
+    QVERIFY(quitImage);
+    QTRY_COMPARE_WITH_TIMEOUT(quitImage->property("status").toInt(), 1, 1000);
+    QVERIFY(QFile::exists(QStringLiteral(":/icons/lucide/power.svg")));
+
+    QObject *closeButton = findByObjectName(window, QStringLiteral("featureCloseButton"));
+    QVERIFY(closeButton);
+    QCOMPARE(closeButton->property("iconName").toString(), QStringLiteral("x"));
+    QCOMPARE(closeButton->property("width").toInt(), 28);
+    QCOMPARE(closeButton->property("height").toInt(), 28);
+
+    QObject *footer = findByObjectName(window, QStringLiteral("sidebarFooter"));
+    QVERIFY(footer);
+    QCOMPARE(footer->property("height").toReal(), 43.0);
+    QVERIFY2(capture.warnings().isEmpty(),
+             qPrintable(capture.warnings().join(QStringLiteral("\n"))));
 }
 
 void TestQmlPreferences::shortcutSettersEditingAndValidation()

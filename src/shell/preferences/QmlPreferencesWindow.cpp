@@ -1,6 +1,7 @@
 #include "QmlPreferencesWindow.h"
 
 #include "LibraryViewModel.h"
+#include "NoteIconImageProvider.h"
 #include "PreferencesViewModel.h"
 
 #include <QDebug>
@@ -9,6 +10,7 @@
 #include <QKeyEvent>
 #include <QMouseEvent>
 #include <QQmlContext>
+#include <QQmlEngine>
 #include <QQuickItem>
 #include <QQuickView>
 #include <QQuickWindow>
@@ -37,6 +39,7 @@ QmlPreferencesWindow::QmlPreferencesWindow(QObject *parent)
     m_view->installEventFilter(this);
     m_view->rootContext()->setContextProperty(QStringLiteral("preferencesModel"), m_model);
     m_view->rootContext()->setContextProperty(QStringLiteral("libraryModel"), m_libraryModel);
+    m_view->engine()->addImageProvider(QStringLiteral("noteicon"), new NoteIconImageProvider);
     m_view->setSource(kPreferencesWindowUrl);
     centerWindow();
 
