@@ -13,7 +13,6 @@
 #include "QmlDockRail.h"
 #include "QmlExportSelectionDialog.h"
 #include "QmlLibraryWindow.h"
-#include "QmlMagicLampOverlay.h"
 #include "QmlNewNoteLocationDialog.h"
 #include "QmlNoteWindowShell.h"
 #include "QmlPreferencesWindow.h"
@@ -266,48 +265,6 @@ bool hasAnchorWithHref(NoteEditorItem *editor, const QString &href)
     return false;
 }
 
-int snapshotVisiblePixelSamples(const QImage &image)
-{
-    if (image.isNull())
-        return 0;
-    const QImage argb = image.convertToFormat(QImage::Format_ARGB32);
-    int count = 0;
-    for (int y = 0; y < argb.height(); y += 2) {
-        for (int x = 0; x < argb.width(); x += 2) {
-            if (qAlpha(argb.pixel(x, y)) > 0)
-                ++count;
-        }
-    }
-    return count;
-}
-
-void verifyMagicLampOverlaySnapshot(QmlMagicLampOverlay *overlay, const QRect &windowRect,
-                                    const QRect &tabRect, DockEdge edge, bool reversed,
-                                    qreal devicePixelRatio)
-{
-    QVERIFY(overlay);
-    QCOMPARE(overlay->edge(), edge);
-    QCOMPARE(overlay->startRect(), windowRect);
-    QCOMPARE(overlay->endRect(), tabRect);
-    QCOMPARE(overlay->reverse(), reversed);
-    const QImage &snapshot = overlay->snapshot();
-    QVERIFY(!snapshot.isNull());
-    const QSize logicalSize = windowRect.size();
-    const QSize deviceSize(qRound(logicalSize.width() * devicePixelRatio),
-                           qRound(logicalSize.height() * devicePixelRatio));
-    QVERIFY2(snapshot.size() == logicalSize || snapshot.size() == deviceSize,
-             qPrintable(QStringLiteral("snapshot=%1x%2 logical=%3x%4 dpr=%5")
-                            .arg(snapshot.width()).arg(snapshot.height())
-                            .arg(logicalSize.width()).arg(logicalSize.height())
-                            .arg(devicePixelRatio)));
-    const int visibleSamples = snapshotVisiblePixelSamples(snapshot);
-    QVERIFY2(visibleSamples > 500, qPrintable(QString::number(visibleSamples)));
-    if (reversed)
-        QCOMPARE(overlay->visualProgress(), 1.0 - overlay->progress());
-    else
-        QCOMPARE(overlay->visualProgress(), overlay->progress());
-}
-
 QString cloudStatusMessage(QmlPreferencesWindow *preferences)
 {
     if (!preferences || !preferences->view())
@@ -479,12 +436,12 @@ private slots:
     void noteWindowAiPopupSignalWiring();
     void noteWindowPopupsHideFocusGuardAndIsolation();
     void noteManagerUsesQmlNoteWindowEditorLifecycle();
-    void noteManagerDockRailCollapseExpandAndMagicLamp();
-    void noteManagerMagicLampCaptureCancelsOnHide();
+    void noteManagerDockRailCollapseExpand();
+    void noteManagerDockExpandHideAndShow();
     void noteManagerCloudRestoreConfirmGuard();
     void noteManagerCloudRestoreCancelsDialogsAndValidatesStaleConfirms();
     void noteManagerCloudUploadConflictConfirm();
-    void noteManagerQuitCancelsPendingMagicLampCapture();
+    void noteManagerQuitWhileExpanded();
     void noteManagerEmptyStoreAndStaleAttachmentDelete();
     void noteManagerStoreUsesFlushedQmlEditorContent();
     void noteManagerLibraryViewAndRestoreState();
@@ -697,25 +654,7 @@ void TestQmlIntegration::runtimeCreatesQmlNoteWindowEditorAndOverlays()
     rail->hideImmediately();
     QVERIFY(!rail->isVisible());
 
-    QImage snapshot(80, 60, QImage::Format_ARGB32_Premultiplied);
-    snapshot.fill(QColor(QStringLiteral("#FFF3C4")));
-    auto *overlay = runtime.createMagicLampOverlay(
-        snapshot, QRect(100, 100, 80, 60), QRect(10, 200, 17, 28),
-        DockEdge::Left, &runtime);
-    QVERIFY(overlay);
-    QVERIFY2(overlay->loadErrors().isEmpty(), qPrintable(describeErrors(overlay->loadErrors())));
-    QCOMPARE(overlay->edge(), DockEdge::Left);
-    QPointer<QmlMagicLampOverlay> overlayGuard(overlay);
-    int finishedCount = 0;
-    connect(overlay, &QmlMagicLampOverlay::finished, &runtime, [&] { ++finishedCount; });
-    overlay->setDuration(30);
-    overlay->start();
-    QVERIFY(overlayGuard);
-    QVERIFY(overlayGuard->isVisible());
-    QTRY_VERIFY_WITH_TIMEOUT(finishedCount == 1, 1000);
-    QTRY_VERIFY_WITH_TIMEOUT(overlayGuard.isNull(), 1000);
-
-    QCOMPARE(runtime.createdHostCount(), baselineHosts + 3);
+    QCOMPARE(runtime.createdHostCount(), baselineHosts + 2);
     QVERIFY2(runtime.loadErrors().isEmpty(), qPrintable(describeErrors(runtime.loadErrors())));
 }
 
@@ -1983,7 +1922,7 @@ void TestQmlIntegration::noteManagerUsesQmlNoteWindowEditorLifecycle()
     closeNoteWindows();
 }
 
-void TestQmlIntegration::noteManagerDockRailCollapseExpandAndMagicLamp()
+void TestQmlIntegration::noteManagerDockRailCollapseExpand()
 {
     QTemporaryDir directory;
     QVERIFY(directory.isValid());
@@ -2014,9 +1953,6 @@ void TestQmlIntegration::noteManagerDockRailCollapseExpandAndMagicLamp()
 
         // Shell dragFinished signal wires into NoteManager's edge docking.
         const QRect firstGeometry = firstWindow->geometry();
-        const QRect secondGeometry = secondWindow->geometry();
-        const qreal firstDpr = firstWindow->view()->devicePixelRatio();
-        const qreal secondDpr = secondWindow->view()->devicePixelRatio();
         firstWindow->model()->notifyDragFinished(
             QPoint(available.left() + 2, firstGeometry.center().y()));
         settle();
@@ -2039,20 +1975,8 @@ void TestQmlIntegration::noteManagerDockRailCollapseExpandAndMagicLamp()
         QCOMPARE(rail->geometry(),
                  QmlDockRail::railGeometry(available, DockEdge::Left, 1));
         QVERIFY2(rail->loadErrors().isEmpty(), qPrintable(describeErrors(rail->loadErrors())));
-        QPointer<QmlMagicLampOverlay> collapseOverlay =
-            manager.findChild<QmlMagicLampOverlay *>();
-        verifyMagicLampOverlaySnapshot(collapseOverlay, firstGeometry,
-                                       rail->tabGlobalRect(first.id), DockEdge::Left, false,
-                                       firstDpr);
-        QVERIFY(collapseOverlay->isVisible());
-        QVERIFY2(collapseOverlay->loadErrors().isEmpty(),
-                 qPrintable(describeErrors(collapseOverlay->loadErrors())));
-        collapseOverlay->stop();
-        collapseOverlay->setProgress(0.25);
-        QCOMPARE(collapseOverlay->visualProgress(), 0.25);
-        collapseOverlay->setDuration(20);
-        collapseOverlay->start();
-        QTRY_VERIFY_WITH_TIMEOUT(collapseOverlay.isNull(), 1000);
+        // No legacy magic-lamp overlay is left behind after collapse/expand.
+        QVERIFY(!manager.findChild<QObject *>(QStringLiteral("magicLampOverlay")));
 
         // Docking a second note reuses the existing single capsule rail.
         QVERIFY(manager.dockNote(second.id, DockEdge::Right, screen->name()));
@@ -2064,16 +1988,7 @@ void TestQmlIntegration::noteManagerDockRailCollapseExpandAndMagicLamp()
         QCOMPARE(noteById(manager, second.id).dockEdge, DockEdge::Left);
         QCOMPARE(noteById(manager, second.id).dockScreen, screen->name());
         QVERIFY(!visibleWindowFor(manager, second.id));
-        QPointer<QmlMagicLampOverlay> secondOverlay =
-            manager.findChild<QmlMagicLampOverlay *>();
-        verifyMagicLampOverlaySnapshot(secondOverlay, secondGeometry,
-                                       rail->tabGlobalRect(second.id), DockEdge::Left, false,
-                                       secondDpr);
-        secondOverlay->stop();
-        secondOverlay->deleteLater();
-        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
-        QCoreApplication::processEvents();
-        QVERIFY(secondOverlay.isNull());
+        QVERIFY(!manager.findChild<QObject *>(QStringLiteral("magicLampOverlay")));
 
         // Clicking a tab through the rail emits expandRequested and expands.
         auto tabLocalPoint = [](QmlDockRail *dockRail, const QString &id) {
@@ -2083,8 +1998,6 @@ void TestQmlIntegration::noteManagerDockRailCollapseExpandAndMagicLamp()
                 : dockRail->geometry().topLeft();
             return global.isValid() ? global.center() - origin : QPoint(-1, -1);
         };
-        const QRect firstTabGlobal = rail->tabGlobalRect(first.id);
-        QVERIFY(firstTabGlobal.isValid());
         const QPoint firstTabLocal = tabLocalPoint(rail, first.id);
         QVERIFY(firstTabLocal.x() >= 0 && firstTabLocal.y() >= 0);
         QSignalSpy railExpandSpy(rail, &QmlDockRail::expandRequested);
@@ -2101,52 +2014,12 @@ void TestQmlIntegration::noteManagerDockRailCollapseExpandAndMagicLamp()
         QVERIFY(expandedFirst->editor()->toPlainText().contains(QStringLiteral("first dockable")));
         QCOMPARE(noteById(manager, first.id).dockEdge, DockEdge::None);
         QVERIFY(noteById(manager, first.id).dockScreen.isEmpty());
-        const QRect expandedGeometry = expandedFirst->geometry();
-        const qreal expandedDpr = expandedFirst->view()->devicePixelRatio();
         rail = visibleDockRailFor(manager);
         QVERIFY(rail);
         QCOMPARE(rail->tabs().size(), 1);
         QCOMPARE(rail->tabs().first().id, second.id);
-        // Expansion MagicLamp waits for the first rendered frame, uses the
-        // full window snapshot rect as start and the tab as end, with reverse
-        // visual progress (effective progress 1 -> 0).
-        QPointer<QmlMagicLampOverlay> expandOverlay;
-        QTRY_VERIFY_WITH_TIMEOUT(
-            (expandOverlay = manager.findChild<QmlMagicLampOverlay *>()) != nullptr,
-            1500);
-        verifyMagicLampOverlaySnapshot(expandOverlay, expandedGeometry, firstTabGlobal,
-                                       DockEdge::Left, true, expandedDpr);
-        QVERIFY(expandOverlay->isVisible());
-        expandOverlay->stop();
-        expandOverlay->setProgress(0.0);
-        QCOMPARE(expandOverlay->visualProgress(), 1.0);
-        expandOverlay->setProgress(0.25);
-        QCOMPARE(expandOverlay->visualProgress(), 0.75);
-        expandOverlay->setProgress(1.0);
-        QCOMPARE(expandOverlay->visualProgress(), 0.0);
-        QVERIFY(expandOverlay->view() && expandOverlay->view()->rootObject());
-        QCOMPARE(expandOverlay->view()->rootObject()->property("reverse").toBool(), true);
-        // Reverse-direction rendered frame at raw progress 1 (visual progress
-        // 0) must draw the full window snapshot, not an empty/transparent frame.
-        QTest::qWait(120);
-        QCoreApplication::processEvents();
-        const QImage reverseFrame = expandOverlay->view()->grabWindow()
-                                        .convertToFormat(QImage::Format_ARGB32);
-        QVERIFY(!reverseFrame.isNull());
-        QVERIFY2(snapshotVisiblePixelSamples(reverseFrame) > 500,
-                 qPrintable(QString::number(snapshotVisiblePixelSamples(reverseFrame))));
-        const qreal expandDpr = expandOverlay->view()->devicePixelRatio();
-        const QSize overlayFrameSize(
-            qRound(expandOverlay->view()->width() * expandDpr),
-            qRound(expandOverlay->view()->height() * expandDpr));
-        QVERIFY2(reverseFrame.width() >= overlayFrameSize.width() - 2
-                     && reverseFrame.height() >= overlayFrameSize.height() - 2,
-                 qPrintable(QStringLiteral("frame=%1x%2 overlay=%3x%4")
-                                .arg(reverseFrame.width()).arg(reverseFrame.height())
-                                .arg(overlayFrameSize.width()).arg(overlayFrameSize.height())));
-        expandOverlay->setDuration(20);
-        expandOverlay->start();
-        QTRY_VERIFY_WITH_TIMEOUT(expandOverlay.isNull(), 1000);
+        settle(120);
+        QVERIFY(!manager.findChild<QObject *>(QStringLiteral("magicLampOverlay")));
 
         // collapseNote chooses the nearest edge and appends to the rail.
         manager.collapseNote(first.id);
@@ -2157,16 +2030,7 @@ void TestQmlIntegration::noteManagerDockRailCollapseExpandAndMagicLamp()
         rail = visibleDockRailFor(manager);
         QVERIFY(rail);
         QCOMPARE(rail->tabs().size(), 2);
-        QPointer<QmlMagicLampOverlay> collapseAgain =
-            manager.findChild<QmlMagicLampOverlay *>();
-        verifyMagicLampOverlaySnapshot(collapseAgain, expandedGeometry,
-                                       rail->tabGlobalRect(first.id), collapsedEdge, false,
-                                       expandedDpr);
-        collapseAgain->stop();
-        collapseAgain->deleteLater();
-        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
-        QCoreApplication::processEvents();
-        QVERIFY(collapseAgain.isNull());
+        QVERIFY(!manager.findChild<QObject *>(QStringLiteral("magicLampOverlay")));
 
         // Dragging the rail emits moveRequested and updates persisted edges.
         rail = visibleDockRailFor(manager);
@@ -2247,136 +2111,77 @@ void TestQmlIntegration::noteManagerDockRailCollapseExpandAndMagicLamp()
     closeNoteWindows();
 }
 
-void TestQmlIntegration::noteManagerMagicLampCaptureCancelsOnHide()
+void TestQmlIntegration::noteManagerDockExpandHideAndShow()
 {
     QTemporaryDir directory;
     QVERIFY(directory.isValid());
     NoteStore store(directory.path());
     Settings settings(directory.path() + QStringLiteral("/DNote.conf"));
     settings.setFirstRun(false);
-    const Note note = makeNote(QStringLiteral("magic-cancel"),
-                               QStringLiteral("cancel capture"));
+    const Note note = makeNote(QStringLiteral("dock-expand-hide"),
+                               QStringLiteral("dock expand hide"));
     QVERIFY(store.save(note));
     QScreen *screen = QGuiApplication::primaryScreen();
     QVERIFY(screen);
 
-    {
-        NoteManager manager(&store, &settings);
-        manager.load();
-        QVERIFY(visibleWindowFor(manager, note.id));
-        auto clearOverlays = [&manager]() {
-            const QList<QmlMagicLampOverlay *> overlays =
-                manager.findChildren<QmlMagicLampOverlay *>();
-            for (QmlMagicLampOverlay *overlay : overlays) {
-                overlay->stop();
-                overlay->deleteLater();
-            }
-            QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
-            QCoreApplication::processEvents();
-            QVERIFY(manager.findChildren<QmlMagicLampOverlay *>().isEmpty());
-        };
-        auto dockAndClearCollapseOverlay = [&]() {
-            QVERIFY(manager.dockNote(note.id, DockEdge::Left, screen->name()));
-            settle();
-            clearOverlays();
-        };
+    NoteManager manager(&store, &settings);
+    manager.load();
+    QVERIFY(visibleWindowFor(manager, note.id));
+    QVERIFY(manager.dockNote(note.id, DockEdge::Left, screen->name()));
+    settle();
+    QVERIFY(!visibleWindowFor(manager, note.id));
+    QVERIFY(visibleDockRailFor(manager));
+    QVERIFY(!manager.findChild<QObject *>(QStringLiteral("magicLampOverlay")));
 
-        dockAndClearCollapseOverlay();
-        QVERIFY(!visibleWindowFor(manager, note.id));
-
-        // Start an expansion, then hide all before the delayed first-frame
-        // capture can create the overlay: the pending capture must be cancelled.
-        manager.expandDockedNote(note.id);
-        QVERIFY(visibleWindowFor(manager, note.id));
-        manager.hideAll();
-        settle(80);
-        QVERIFY(!manager.findChild<QmlMagicLampOverlay *>());
-        QVERIFY(!visibleWindowFor(manager, note.id));
-        manager.showAll();
-        settle();
-        QVERIFY(visibleWindowFor(manager, note.id));
-
-        // Repeated expand requests on an already expanded note remain
-        // harmless and do not schedule stale overlays.
-        manager.expandDockedNote(note.id);
-        manager.expandDockedNote(note.id);
-        settle(80);
-        QVERIFY(!manager.findChild<QmlMagicLampOverlay *>());
-        QVERIFY(visibleWindowFor(manager, note.id));
-
-        // Single-window hide request cancels the pending capture.
-        dockAndClearCollapseOverlay();
-        manager.expandDockedNote(note.id);
-        QmlNoteWindowShell *expanded = visibleWindowFor(manager, note.id);
-        QVERIFY(expanded);
-        expanded->model()->requestHide();
-        settle(80);
-        QVERIFY(!manager.findChild<QmlMagicLampOverlay *>());
-        QVERIFY(!visibleWindowFor(manager, note.id));
-        manager.showAll();
-        settle();
-        QVERIFY(visibleWindowFor(manager, note.id));
-
-        // Window-manager close path (non-allowClose) cancels the pending capture.
-        dockAndClearCollapseOverlay();
-        manager.expandDockedNote(note.id);
-        expanded = visibleWindowFor(manager, note.id);
-        QVERIFY(expanded);
-        expanded->close();
-        settle(80);
-        QVERIFY(!manager.findChild<QmlMagicLampOverlay *>());
-        QVERIFY(!visibleWindowFor(manager, note.id));
-        manager.showAll();
-        settle();
-        QVERIFY(visibleWindowFor(manager, note.id));
-
-        // Timeout silent cancellation: keep the expanded window visible but
-        // make its rendered frame transparent so the retry budget expires
-        // without a nested event loop and without creating an overlay.
-        dockAndClearCollapseOverlay();
-        manager.expandDockedNote(note.id);
-        expanded = visibleWindowFor(manager, note.id);
-        QVERIFY(expanded);
-        auto *rootItem = qobject_cast<QQuickItem *>(
-            expanded->view() ? expanded->view()->rootObject() : nullptr);
-        QVERIFY(rootItem);
-        rootItem->setOpacity(0.0);
-        settle();
-        QTest::qWait(1700);
-        QCoreApplication::processEvents();
-        QVERIFY(!manager.findChild<QmlMagicLampOverlay *>());
-        QVERIFY(expanded->isVisible());
-        rootItem->setOpacity(1.0);
-        QVERIFY2(qmlRuntimeOf(manager)->loadErrors().isEmpty(),
-                 qPrintable(describeErrors(qmlRuntimeOf(manager)->loadErrors())));
-    }
-    closeNoteWindows();
-
-    // Destroying a manager with a pending capture timer must cancel it safely.
-    {
-        auto *manager = new NoteManager(&store, &settings);
-        manager->load();
-        QVERIFY(visibleWindowFor(*manager, note.id));
-        QVERIFY(manager->dockNote(note.id, DockEdge::Left, screen->name()));
-        settle();
-        const QList<QmlMagicLampOverlay *> overlays =
-            manager->findChildren<QmlMagicLampOverlay *>();
-        for (QmlMagicLampOverlay *overlay : overlays) {
-            overlay->stop();
-            overlay->deleteLater();
-        }
-        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
-        QCoreApplication::processEvents();
-        QVERIFY(manager->findChildren<QmlMagicLampOverlay *>().isEmpty());
-        manager->expandDockedNote(note.id);
-        QVERIFY(visibleWindowFor(*manager, note.id));
-        QVERIFY(!manager->findChild<QmlMagicLampOverlay *>());
-        delete manager;
-    }
+    manager.expandDockedNote(note.id);
+    QmlNoteWindowShell *expanded = visibleWindowFor(manager, note.id);
+    QVERIFY(expanded);
     settle(80);
+    QVERIFY(!manager.findChild<QObject *>(QStringLiteral("magicLampOverlay")));
+
+    manager.hideAll();
+    settle(80);
+    QVERIFY(!visibleWindowFor(manager, note.id));
+    QVERIFY(!manager.findChild<QObject *>(QStringLiteral("magicLampOverlay")));
+    manager.showAll();
+    settle();
+    QVERIFY(visibleWindowFor(manager, note.id));
+
+    manager.expandDockedNote(note.id);
+    manager.expandDockedNote(note.id);
+    settle(80);
+    QVERIFY(visibleWindowFor(manager, note.id));
+    QVERIFY(!manager.findChild<QObject *>(QStringLiteral("magicLampOverlay")));
+
+    QVERIFY(manager.dockNote(note.id, DockEdge::Left, screen->name()));
+    settle();
+    manager.expandDockedNote(note.id);
+    expanded = visibleWindowFor(manager, note.id);
+    QVERIFY(expanded);
+    expanded->model()->requestHide();
+    settle(80);
+    QVERIFY(!visibleWindowFor(manager, note.id));
+    QVERIFY(!manager.findChild<QObject *>(QStringLiteral("magicLampOverlay")));
+    manager.showAll();
+    settle();
+    QVERIFY(visibleWindowFor(manager, note.id));
+
+    QVERIFY(manager.dockNote(note.id, DockEdge::Left, screen->name()));
+    settle();
+    manager.expandDockedNote(note.id);
+    expanded = visibleWindowFor(manager, note.id);
+    QVERIFY(expanded);
+    expanded->close();
+    settle(80);
+    QVERIFY(!visibleWindowFor(manager, note.id));
+    QVERIFY(!manager.findChild<QObject *>(QStringLiteral("magicLampOverlay")));
+    manager.showAll();
+    settle();
+    QVERIFY(visibleWindowFor(manager, note.id));
+    QVERIFY2(qmlRuntimeOf(manager)->loadErrors().isEmpty(),
+             qPrintable(describeErrors(qmlRuntimeOf(manager)->loadErrors())));
     closeNoteWindows();
 }
-
 void TestQmlIntegration::noteManagerCloudRestoreConfirmGuard()
 {
     QTemporaryDir directory;
@@ -2528,30 +2333,13 @@ void TestQmlIntegration::noteManagerCloudRestoreCancelsDialogsAndValidatesStaleC
         QCOMPARE(manager.findChildren<QmlNewNoteLocationDialog *>().size(), 1);
         QCOMPARE(manager.findChildren<QmlExportSelectionDialog *>().size(), 1);
 
-        // Prepare a pending expansion MagicLamp capture; starting the cloud
-        // restore must cancel it before any overlay can be created.
-        QVERIFY(manager.dockNote(first.id, DockEdge::Left, screen->name()));
-        settle();
-        const QList<QmlMagicLampOverlay *> preRestoreOverlays =
-            manager.findChildren<QmlMagicLampOverlay *>();
-        for (QmlMagicLampOverlay *overlay : preRestoreOverlays) {
-            overlay->stop();
-            overlay->deleteLater();
-        }
-        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
-        QCoreApplication::processEvents();
-        QVERIFY(manager.findChild<QmlMagicLampOverlay *>() == nullptr);
-        manager.expandDockedNote(first.id);
-        QVERIFY(visibleWindowFor(manager, first.id));
-        QVERIFY(manager.findChild<QmlMagicLampOverlay *>() == nullptr);
-
         // Delaying the restore status keeps the restore-in-progress window
         // observable while we verify dialog cancellation and notices.
         cloud.delayedStatusMs = 500;
         service->accept();
         QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
         QCoreApplication::processEvents();
-        QVERIFY(manager.findChild<QmlMagicLampOverlay *>() == nullptr);
+        QVERIFY(!manager.findChild<QObject *>(QStringLiteral("magicLampOverlay")));
         QVERIFY(manager.findChildren<QmlNewNoteLocationDialog *>().isEmpty());
         QVERIFY(manager.findChildren<QmlExportSelectionDialog *>().isEmpty());
         QCOMPARE(manager.notes().size(), 1);
@@ -2680,15 +2468,15 @@ void TestQmlIntegration::noteManagerCloudUploadConflictConfirm()
     closeNoteWindows();
 }
 
-void TestQmlIntegration::noteManagerQuitCancelsPendingMagicLampCapture()
+void TestQmlIntegration::noteManagerQuitWhileExpanded()
 {
     QTemporaryDir directory;
     QVERIFY(directory.isValid());
     NoteStore store(directory.path());
     Settings settings(directory.path() + QStringLiteral("/DNote.conf"));
     settings.setFirstRun(false);
-    const Note note = makeNote(QStringLiteral("magic-quit"),
-                               QStringLiteral("quit cancels capture"));
+    const Note note = makeNote(QStringLiteral("quit-expanded"),
+                               QStringLiteral("quit while expanded"));
     QVERIFY(store.save(note));
     QScreen *screen = QGuiApplication::primaryScreen();
     QVERIFY(screen);
@@ -2698,25 +2486,16 @@ void TestQmlIntegration::noteManagerQuitCancelsPendingMagicLampCapture()
     QVERIFY(visibleWindowFor(manager, note.id));
     QVERIFY(manager.dockNote(note.id, DockEdge::Left, screen->name()));
     settle();
-    const QList<QmlMagicLampOverlay *> overlays =
-        manager.findChildren<QmlMagicLampOverlay *>();
-    for (QmlMagicLampOverlay *overlay : overlays) {
-        overlay->stop();
-        overlay->deleteLater();
-    }
-    QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
-    QCoreApplication::processEvents();
-    QVERIFY(manager.findChildren<QmlMagicLampOverlay *>().isEmpty());
     manager.expandDockedNote(note.id);
     QVERIFY(visibleWindowFor(manager, note.id));
-    QVERIFY(!manager.findChild<QmlMagicLampOverlay *>());
+    settle(80);
+    QVERIFY(!manager.findChild<QObject *>(QStringLiteral("magicLampOverlay")));
     manager.quit();
     QCoreApplication::processEvents();
-    QVERIFY(!manager.findChild<QmlMagicLampOverlay *>());
+    QVERIFY(!manager.findChild<QObject *>(QStringLiteral("magicLampOverlay")));
     QVERIFY(!visibleWindowFor(manager, note.id));
     closeNoteWindows();
 }
-
 void TestQmlIntegration::noteManagerEmptyStoreAndStaleAttachmentDelete()
 {
     Note empty;

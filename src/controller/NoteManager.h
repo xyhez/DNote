@@ -349,20 +349,6 @@ signals:
 };
 
 /**
- * @brief Narrow magic-lamp overlay contract consumed by NoteManager.
- */
-class NoteMagicLampHost : public QObject
-{
-    Q_OBJECT
-public:
-    explicit NoteMagicLampHost(QObject *parent = nullptr) : QObject(parent) {}
-    ~NoteMagicLampHost() override = default;
-
-    virtual void setReverse(bool reverse) = 0;
-    virtual void start() = 0;
-};
-
-/**
  * @brief Message/confirm/input/file-picker dialog contract consumed by NoteManager.
  */
 class NoteDialogHost : public QObject
@@ -415,10 +401,6 @@ public:
     virtual NoteWindowHost *createNoteWindowHost(const Note &note, QObject *parent) = 0;
     virtual NoteDockRailHost *createDockRailHost(DockEdge edge, const QString &screenName,
                                                  QObject *parent) = 0;
-    virtual NoteMagicLampHost *createMagicLampOverlayHost(const QImage &snapshot,
-                                                          const QRect &start,
-                                                          const QRect &end, DockEdge edge,
-                                                          QObject *parent) = 0;
     virtual NotePreferencesHost *createPreferencesWindowHost(QObject *parent) = 0;
     virtual NoteRecallHost *createRecallWindowHost(QObject *parent) = 0;
 
@@ -744,19 +726,9 @@ private:
     void wireQmlNoteWindow(NoteWindowHost *window, const QString &noteId);
 
     /**
-     * @brief Waits for the expanded note window's first rendered frame, then
-     *        starts a reverse MagicLamp overlay toward the dock tab.
-     */
-    void startExpandMagicLamp(NoteWindowHost *window, const QString &noteId,
-                              const QRect &tabGlobalRect, DockEdge edge);
-
-    /**
      * @brief Returns the runtime dialog host, or nullptr when unavailable.
      */
     NoteDialogHost *dialogHost() const;
-
-    void cancelMagicLampCapture(const QString &id);
-    void clearMagicLampCaptures();
 
     /**
      * @brief Refreshes counts and library/preferences UI.
@@ -876,7 +848,6 @@ private:
     bool m_ownsUiRuntime = false;
     NoteExportDialogHost *m_exportSelectionDialog = nullptr;
     NoteNewNoteDialogHost *m_newNoteDialog = nullptr;
-    QHash<QString, QTimer *> m_magicLampCaptureTimers;
     QString m_deleteConfirmId;
     int m_deleteConfirmRequestId = 0;
     quint64 m_stateGeneration = 0;

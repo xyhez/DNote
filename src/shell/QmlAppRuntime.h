@@ -15,7 +15,6 @@ class QmlDialogService;
 class QmlDockRail;
 class QmlExportSelectionDialog;
 class QmlLibraryWindow;
-class QmlMagicLampOverlay;
 class QmlNewNoteLocationDialog;
 class QmlNoteWindowShell;
 class QmlPreferencesWindow;
@@ -54,9 +53,6 @@ public:
     NoteWindowHost *createNoteWindowHost(const Note &note, QObject *parent) override;
     NoteDockRailHost *createDockRailHost(DockEdge edge, const QString &screenName,
                                          QObject *parent) override;
-    NoteMagicLampHost *createMagicLampOverlayHost(const QImage &snapshot, const QRect &start,
-                                                  const QRect &end, DockEdge edge,
-                                                  QObject *parent) override;
     NotePreferencesHost *createPreferencesWindowHost(QObject *parent) override;
     NoteRecallHost *createRecallWindowHost(QObject *parent) override;
     DockEdge dockEdgeAt(const QRect &window, const QPoint &globalPosition,
@@ -150,13 +146,6 @@ public:
      */
     QmlDockRail *createDockRail(DockEdge edge, const QString &screenName,
                                 QObject *parent = nullptr);
-
-    /**
-     * @brief Creates a QML MagicLamp collapse/expand overlay host.
-     */
-    QmlMagicLampOverlay *createMagicLampOverlay(const QImage &snapshot, const QRect &start,
-                                                const QRect &end, DockEdge edge,
-                                                QObject *parent = nullptr);
 
 signals:
     /**

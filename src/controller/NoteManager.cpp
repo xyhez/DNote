@@ -46,35 +46,6 @@ void hideDockRailImmediately(NoteDockRailHost *rail)
         rail->hideImmediately();
 }
 
-bool hasVisibleSnapshotPixels(const QImage &image)
-{
-    if (image.isNull() || image.width() <= 0 || image.height() <= 0)
-        return false;
-    const QImage argb = image.format() == QImage::Format_ARGB32_Premultiplied
-        ? image
-        : image.convertToFormat(QImage::Format_ARGB32_Premultiplied);
-    for (int y = 0; y < argb.height(); ++y) {
-        const QRgb *line = reinterpret_cast<const QRgb *>(argb.constScanLine(y));
-        for (int x = 0; x < argb.width(); ++x) {
-            if (qAlpha(line[x]) > 0)
-                return true;
-        }
-    }
-    return false;
-}
-
-QImage grabNoteWindowSnapshot(NoteWindowHost *window)
-{
-    // Never yield to a nested event loop here: callers may hold note/window
-    // state across this call. A single non-yielding grab either returns a
-    // usable frame or an empty image; callers decide whether to retry async
-    // or skip the animation.
-    if (!window || !window->isVisible())
-        return QImage();
-    const QImage snapshot = window->grabWindowImage();
-    return hasVisibleSnapshotPixels(snapshot) ? snapshot : QImage();
-}
-
 // Copies editor/window-owned fields into the stored note. Dock, hidden and
 // library state stay owned by NoteManager so a stale window snapshot can never
 // bring back a previous lifecycle state.
@@ -235,7 +206,6 @@ NoteManager::~NoteManager()
         delete m_transferDialog;
         m_transferDialog = nullptr;
     }
-    clearMagicLampCaptures();
     if (m_newNoteDialog) {
         delete m_newNoteDialog;
         m_newNoteDialog = nullptr;
@@ -648,132 +618,6 @@ void NoteManager::wireQmlNoteWindow(NoteWindowHost *window, const QString &noteI
             });
 }
 
-void NoteManager::cancelMagicLampCapture(const QString &id)
-{
-    QTimer *timer = m_magicLampCaptureTimers.take(id);
-    if (!timer)
-        return;
-    timer->stop();
-    timer->deleteLater();
-}
-
-void NoteManager::clearMagicLampCaptures()
-{
-    const QStringList ids = m_magicLampCaptureTimers.keys();
-    for (const QString &id : ids)
-        cancelMagicLampCapture(id);
-}
-
-void NoteManager::startExpandMagicLamp(NoteWindowHost *window, const QString &noteId,
-                                       const QRect &tabGlobalRect, DockEdge edge)
-{
-    if (!window || !tabGlobalRect.isValid() || !m_uiRuntime)
-        return;
-    cancelMagicLampCapture(noteId);
-    QTimer *timer = new QTimer(this);
-    timer->setSingleShot(true);
-    timer->setInterval(16);
-    m_magicLampCaptureTimers.insert(noteId, timer);
-    QPointer<NoteWindowHost> windowGuard(window);
-    auto attempts = std::make_shared<int>(0);
-    auto finished = std::make_shared<bool>(false);
-    auto isCurrent = [this, noteId, timer]() {
-        return m_magicLampCaptureTimers.value(noteId) == timer;
-    };
-    auto finishTimer = [this, noteId, timer, finished, isCurrent]() {
-        if (*finished)
-            return;
-        *finished = true;
-        if (isCurrent())
-            m_magicLampCaptureTimers.remove(noteId);
-        timer->stop();
-        timer->deleteLater();
-    };
-    auto windowReady = [this, noteId, windowGuard]() {
-        if (!windowGuard || !windowGuard->isVisible()
-            || !windowGuard->isViewVisible()
-            || m_windows.value(noteId) != windowGuard.data()) {
-            return false;
-        }
-        const Note *current = findNote(noteId);
-        return current && !current->hidden && current->dockEdge == DockEdge::None;
-    };
-    auto attempt = [this, noteId, timer, windowGuard,
-                    tabGlobalRect, edge, attempts, isCurrent, finishTimer,
-                    windowReady]() {
-        if (!isCurrent())
-            return;
-        if (!windowReady()) {
-            finishTimer();
-            return;
-        }
-        if (!windowGuard->isViewExposed() && *attempts < 90) {
-            ++*attempts;
-            if (!isCurrent() || !windowReady()) {
-                finishTimer();
-                return;
-            }
-            timer->start();
-            return;
-        }
-        const QImage snapshot = grabNoteWindowSnapshot(windowGuard);
-        // Revalidate after the grab; platform grab implementations must not
-        // yield events, but keep the lifecycle guard explicit.
-        if (!isCurrent() || !windowReady()) {
-            finishTimer();
-            return;
-        }
-        if (!hasVisibleSnapshotPixels(snapshot) && *attempts < 90) {
-            ++*attempts;
-            if (!isCurrent() || !windowReady()) {
-                finishTimer();
-                return;
-            }
-            timer->start();
-            return;
-        }
-        const QRect windowRect = windowGuard->geometry();
-        const bool usable = !snapshot.isNull() && hasVisibleSnapshotPixels(snapshot)
-            && windowRect.isValid();
-        finishTimer();
-        if (!usable || !windowReady()) {
-            return;
-        }
-        NoteMagicLampHost *overlay = m_uiRuntime
-            ? m_uiRuntime->createMagicLampOverlayHost(snapshot, windowRect, tabGlobalRect,
-                                                      edge, this)
-            : nullptr;
-        if (!overlay)
-            return;
-        // Creating the overlay must not leave a stale animation if the window
-        // was hidden/destroyed or re-docked during setup.
-        if (!windowReady()) {
-            delete overlay;
-            return;
-        }
-        overlay->setReverse(true);
-        overlay->start();
-    };
-    connect(timer, &QTimer::timeout, this, attempt);
-    if (windowGuard) {
-        connect(window, &NoteWindowHost::viewFrameSwapped, timer,
-                [timer, isCurrent, attempt]() {
-                    if (timer->isActive() && isCurrent()) {
-                        timer->stop();
-                        attempt();
-                    }
-                });
-        connect(window, &NoteWindowHost::viewVisibleChanged, timer,
-                [timer, isCurrent, attempt](bool visible) {
-                    if (visible && timer->isActive() && isCurrent()) {
-                        timer->stop();
-                        attempt();
-                    }
-                });
-    }
-    timer->start();
-}
-
 NoteWindowHost *NoteManager::createWindow(Note &note)
 {
     if (m_cloudRestoreInProgress)
@@ -832,7 +676,6 @@ void NoteManager::onManualSaveRequested(const QString &id)
 
 void NoteManager::onHideRequested(const QString &id)
 {
-    cancelMagicLampCapture(id);
     if (m_cloudRestoreInProgress)
         return;
     Note *note = findNote(id);
@@ -1176,7 +1019,6 @@ void NoteManager::confirmDelete(const QString &id)
 
 void NoteManager::closeWindow(const QString &id, bool allowClose)
 {
-    cancelMagicLampCapture(id);
     NoteWindowHost *window = m_windows.take(id);
     if (!window)
         return;
@@ -1227,7 +1069,6 @@ void NoteManager::hideAll()
 {
     if (m_cloudRestoreInProgress)
         return;
-    clearMagicLampCaptures();
     for (Note &note : m_notes) {
         if (!note.inLibrary || note.dockEdge != DockEdge::None) {
             if (!note.hidden) {
@@ -2285,7 +2126,6 @@ bool NoteManager::dockNote(const QString &id, DockEdge edge, const QString &scre
     Note *note = findNote(id);
     if (!note || note->hidden || note->dockEdge != DockEdge::None)
         return false;
-    cancelMagicLampCapture(id);
     // Keep a single capsule rail: when one already exists, collapse into it
     // regardless of the edge computed from the note position.
     DockEdge targetEdge = edge;
@@ -2310,9 +2150,6 @@ bool NoteManager::dockNote(const QString &id, DockEdge edge, const QString &scre
         targetScreen = existingRail->screenName();
     }
     NoteWindowHost *window = m_windows.value(id);
-    QImage magicSnapshot;
-    QRect magicStart;
-    bool magicReady = false;
     if (window) {
         QPointer<NoteWindowHost> windowGuard(window);
         // Snapshot before touching the raw Note*: even synchronous model
@@ -2326,23 +2163,12 @@ bool NoteManager::dockNote(const QString &id, DockEdge edge, const QString &scre
         }
         applyNoteSnapshot(*note, liveSnapshot);
         note = findNote(id);
-        if (!note || note->hidden || note->dockEdge != DockEdge::None
-            || !windowGuard || m_windows.value(id) != windowGuard.data()
-            || !windowGuard->isVisible()) {
-            return false;
-        }
-        magicStart = windowGuard->geometry();
-        // Single non-yielding grab. If the first frame is not ready, skip the
-        // collapse overlay instead of spinning a nested event loop.
-        magicSnapshot = grabNoteWindowSnapshot(windowGuard);
-        note = findNote(id);
         window = m_windows.value(id);
         if (!note || note->hidden || note->dockEdge != DockEdge::None
             || !windowGuard || window != windowGuard.data()
             || !windowGuard->isVisible()) {
             return false;
         }
-        magicReady = !magicSnapshot.isNull() && magicStart.isValid();
     }
     if (!note)
         return false;
@@ -2356,21 +2182,6 @@ bool NoteManager::dockNote(const QString &id, DockEdge edge, const QString &scre
             m_preferencesWindow->updateLibraryNote(*updated);
     }
     rebuildDockRails();
-    if (magicReady && m_uiRuntime) {
-        Note *docked = findNote(id);
-        if (docked && docked->dockEdge != DockEdge::None) {
-            const QString key = docked->dockScreen + QLatin1Char('|')
-                + dockEdgeToKey(docked->dockEdge);
-            NoteDockRailHost *rail = m_dockRails.value(key);
-            const QRect magicEnd = rail ? rail->tabGlobalRect(id) : QRect();
-            if (magicEnd.isValid()) {
-                auto *overlay = m_uiRuntime->createMagicLampOverlayHost(
-                    magicSnapshot, magicStart, magicEnd, docked->dockEdge, this);
-                if (overlay)
-                    overlay->start();
-            }
-        }
-    }
     return true;
 }
 
@@ -2381,15 +2192,6 @@ void NoteManager::expandDockedNote(const QString &id)
     Note *note = findNote(id);
     if (!note)
         return;
-    QRect magicTabRect;
-    DockEdge magicEdge = note->dockEdge;
-    if (magicEdge != DockEdge::None) {
-        const QString key = screenNameFor(*note) + QLatin1Char('|')
-            + dockEdgeToKey(magicEdge);
-        NoteDockRailHost *rail = m_dockRails.value(key);
-        if (rail)
-            magicTabRect = rail->tabGlobalRect(id);
-    }
     note->dockEdge = DockEdge::None;
     note->dockScreen.clear();
     note->hidden = false;
@@ -2399,8 +2201,6 @@ void NoteManager::expandDockedNote(const QString &id)
     if (!window)
         return;
     window->activateWindow();
-    if (magicTabRect.isValid())
-        startExpandMagicLamp(window, id, magicTabRect, magicEdge);
 }
 
 void NoteManager::onDragFinished(const QString &id, const QPoint &globalPosition)
@@ -2492,7 +2292,6 @@ void NoteManager::quit()
     if (m_quitting)
         return;
     m_quitting = true;
-    clearMagicLampCaptures();
     for (NoteWindowHost *window : m_windows) {
         window->setAllowClose(true);
         window->flushSave();
@@ -2757,7 +2556,6 @@ void NoteManager::performCloudRestore()
 {
     ++m_stateGeneration;
     cancelPendingConfirmDialogs();
-    clearMagicLampCaptures();
     for (NoteWindowHost *window : m_windows) {
         if (window)
             window->flushSave();
@@ -2815,7 +2613,6 @@ void NoteManager::onCloudRestoreFinished(bool ok, const CloudRestoreResult &resu
 void NoteManager::reloadAfterCloudRestore()
 {
     m_lastStoredId.clear();
-    clearMagicLampCaptures();
     const QStringList openIds = m_windows.keys();
     for (const QString &id : openIds)
         closeWindow(id, false);

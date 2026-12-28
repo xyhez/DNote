@@ -6,7 +6,6 @@
 #include "QmlDockRail.h"
 #include "QmlExportSelectionDialog.h"
 #include "QmlLibraryWindow.h"
-#include "QmlMagicLampOverlay.h"
 #include "QmlNewNoteLocationDialog.h"
 #include "QmlNoteWindowShell.h"
 #include "QmlPreferencesWindow.h"
@@ -721,42 +720,6 @@ private:
     QPointer<QmlTransferProgressDialog> m_dialog;
 };
 
-class QmlMagicLampHostAdapter final : public NoteMagicLampHost
-{
-public:
-    explicit QmlMagicLampHostAdapter(QmlMagicLampOverlay *overlay)
-        : m_overlay(overlay)
-    {
-        if (!m_overlay)
-            return;
-        m_overlay->setParent(this);
-        // Auto-deleting overlays destroy themselves when their animation ends;
-        // mirror that lifetime on the adapter that owns them.
-        connect(m_overlay, &QObject::destroyed, this, [this] { deleteLater(); });
-    }
-    ~QmlMagicLampHostAdapter() override
-    {
-        if (m_overlay) {
-            disconnect(m_overlay, nullptr, this, nullptr);
-            delete m_overlay.data();
-        }
-    }
-
-    void setReverse(bool reverse) override
-    {
-        if (m_overlay)
-            m_overlay->setReverse(reverse);
-    }
-    void start() override
-    {
-        if (m_overlay)
-            m_overlay->start();
-    }
-
-private:
-    QPointer<QmlMagicLampOverlay> m_overlay;
-};
-
 class QmlDialogHostAdapter final : public NoteDialogHost
 {
 public:
@@ -934,17 +897,6 @@ NoteDockRailHost *QmlAppRuntime::createDockRailHost(DockEdge edge, const QString
                                                      QObject *parent)
 {
     auto *adapter = new QmlDockRailHostAdapter(createDockRail(edge, screenName, nullptr));
-    adapter->setParent(parent);
-    return adapter;
-}
-
-NoteMagicLampHost *QmlAppRuntime::createMagicLampOverlayHost(const QImage &snapshot,
-                                                              const QRect &start,
-                                                              const QRect &end, DockEdge edge,
-                                                              QObject *parent)
-{
-    auto *adapter = new QmlMagicLampHostAdapter(
-        createMagicLampOverlay(snapshot, start, end, edge, nullptr));
     adapter->setParent(parent);
     return adapter;
 }
@@ -1167,16 +1119,6 @@ QmlDockRail *QmlAppRuntime::createDockRail(DockEdge edge, const QString &screenN
                                            QObject *parent)
 {
     auto *host = new QmlDockRail(edge, screenName, parent);
-    trackHost(host, host->loadErrors());
-    return host;
-}
-
-QmlMagicLampOverlay *QmlAppRuntime::createMagicLampOverlay(const QImage &snapshot,
-                                                           const QRect &start,
-                                                           const QRect &end, DockEdge edge,
-                                                           QObject *parent)
-{
-    auto *host = new QmlMagicLampOverlay(snapshot, start, end, edge, parent);
     trackHost(host, host->loadErrors());
     return host;
 }
