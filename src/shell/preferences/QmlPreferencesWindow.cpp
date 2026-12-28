@@ -87,6 +87,8 @@ QmlPreferencesWindow::QmlPreferencesWindow(QObject *parent)
             &QmlPreferencesWindow::cloudRestoreRequested);
     connect(m_model, &PreferencesViewModel::cloudCancelRequested, this,
             &QmlPreferencesWindow::cloudCancelRequested);
+    connect(m_model, &PreferencesViewModel::cloudAutoSyncChanged, this,
+            &QmlPreferencesWindow::cloudAutoSyncChanged);
     connect(m_model, &PreferencesViewModel::checkUpdateRequested, this,
             &QmlPreferencesWindow::checkUpdateRequested);
     connect(m_model, &PreferencesViewModel::downloadUpdateRequested, this,
@@ -272,6 +274,12 @@ void QmlPreferencesWindow::setCloudCancelEnabled(bool enabled)
 {
     if (m_model)
         m_model->setCloudCancelEnabled(enabled);
+}
+
+void QmlPreferencesWindow::setCloudAutoSync(bool enabled)
+{
+    if (m_model)
+        m_model->setCloudAutoSync(enabled);
 }
 
 void QmlPreferencesWindow::clearCloudPassword()

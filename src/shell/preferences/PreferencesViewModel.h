@@ -78,6 +78,7 @@ class PreferencesViewModel : public QObject
     Q_PROPERTY(bool cloudLoggedIn READ cloudLoggedIn NOTIFY cloudSessionChanged)
     Q_PROPERTY(bool cloudBusy READ cloudBusy NOTIFY cloudBusyChanged)
     Q_PROPERTY(bool cloudCancelEnabled READ cloudCancelEnabled NOTIFY cloudCancelEnabledChanged)
+    Q_PROPERTY(bool cloudAutoSync READ cloudAutoSync NOTIFY cloudAutoSyncValueChanged)
     Q_PROPERTY(QString cloudStatusMessage READ cloudStatusMessage NOTIFY cloudStatusMessageChanged)
 
     // Update page.
@@ -140,6 +141,7 @@ public:
     void setCloudStatusMessage(const QString &message);
     void setCloudBusy(bool busy);
     void setCloudCancelEnabled(bool enabled);
+    void setCloudAutoSync(bool enabled);
     void clearCloudPassword();
     void setUpdateAutoCheck(bool enabled);
     void setUpdateCurrentVersion(const QString &version);
@@ -202,6 +204,7 @@ public:
     bool cloudLoggedIn() const { return m_cloudLoggedIn; }
     bool cloudBusy() const { return m_cloudBusy; }
     bool cloudCancelEnabled() const { return m_cloudCancelEnabled; }
+    bool cloudAutoSync() const { return m_cloudAutoSync; }
     QString cloudStatusMessage() const { return m_cloudStatusMessage; }
 
     // Update getters.
@@ -274,6 +277,7 @@ public:
     Q_INVOKABLE void uploadCloud();
     Q_INVOKABLE void restoreCloud();
     Q_INVOKABLE void cancelCloud();
+    Q_INVOKABLE void toggleCloudAutoSync();
 
     // QML invokables: update actions.
     Q_INVOKABLE void checkUpdate();
@@ -321,6 +325,7 @@ signals:
     void cloudSessionChanged();
     void cloudBusyChanged();
     void cloudCancelEnabledChanged();
+    void cloudAutoSyncValueChanged();
     void cloudStatusMessageChanged();
     void updateAutoCheckValueChanged();
     void updateCurrentVersionChanged();
@@ -352,6 +357,7 @@ signals:
     void cloudUploadRequested();
     void cloudRestoreRequested();
     void cloudCancelRequested();
+    void cloudAutoSyncChanged(bool enabled);
     void checkUpdateRequested();
     void downloadUpdateRequested();
     void cancelUpdateDownloadRequested();
@@ -437,6 +443,7 @@ private:
     bool m_cloudLoggedIn = false;
     bool m_cloudBusy = false;
     bool m_cloudCancelEnabled = true;
+    bool m_cloudAutoSync = true;
     QString m_cloudStatusMessage;
 
     bool m_updateAutoCheck = true;

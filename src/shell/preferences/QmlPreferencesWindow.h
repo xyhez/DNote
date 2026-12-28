@@ -51,6 +51,7 @@ public:
     void setCloudStatusMessage(const QString &message);
     void setCloudBusy(bool busy);
     void setCloudCancelEnabled(bool enabled);
+    void setCloudAutoSync(bool enabled);
     void clearCloudPassword();
     void setUpdateAutoCheck(bool enabled);
     void setUpdateCurrentVersion(const QString &version);
@@ -96,6 +97,7 @@ signals:
     void cloudUploadRequested();
     void cloudRestoreRequested();
     void cloudCancelRequested();
+    void cloudAutoSyncChanged(bool enabled);
     void checkUpdateRequested();
     void downloadUpdateRequested();
     void cancelUpdateDownloadRequested();

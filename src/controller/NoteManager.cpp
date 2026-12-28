@@ -40,6 +40,12 @@
 
 namespace {
 
+// 自动云同步定时参数：本地修改防抖、启动/登录后延迟检查、后台轮询与忙碌重试。
+constexpr int kAutoSyncDebounceMs = 3000;
+constexpr int kAutoSyncStartupDelayMs = 1500;
+constexpr int kAutoSyncPollMs = 60000;
+constexpr int kAutoSyncBusyRetryMs = 2000;
+
 void hideDockRailImmediately(NoteDockRailHost *rail)
 {
     if (rail)
@@ -122,10 +128,20 @@ NoteManager::NoteManager(NoteStore *store, Settings *settings, QObject *parent,
     QString cloudLoadError;
     if (!m_cloudState->load(&m_cloudSettings, &cloudLoadError))
         qWarning() << "DNote: cloud sync state load failed:" << cloudLoadError;
+    m_autoSyncDebounce = new QTimer(this);
+    m_autoSyncDebounce->setSingleShot(true);
+    connect(m_autoSyncDebounce, &QTimer::timeout, this,
+            &NoteManager::requestAutoCloudSync);
+    m_autoSyncPoll = new QTimer(this);
+    m_autoSyncPoll->setInterval(kAutoSyncPollMs);
+    connect(m_autoSyncPoll, &QTimer::timeout, this,
+            &NoteManager::requestAutoCloudSync);
     connect(m_cloudSync, &CloudSyncService::authFinished, this,
             &NoteManager::onCloudAuthFinished);
     connect(m_cloudSync, &CloudSyncService::logoutFinished, this,
             &NoteManager::onCloudLogoutFinished);
+    connect(m_cloudSync, &CloudSyncService::statusFinished, this,
+            &NoteManager::onCloudStatusFinished);
     connect(m_cloudSync, &CloudSyncService::uploadFinished, this,
             &NoteManager::onCloudUploadFinished);
     connect(m_cloudSync, &CloudSyncService::restoreFinished, this,
@@ -138,7 +154,10 @@ NoteManager::NoteManager(NoteStore *store, Settings *settings, QObject *parent,
                     m_preferencesWindow->setCloudCancelEnabled(enabled);
             });
     connect(m_memoryExtractor, &MemoryExtractor::changed, this,
-            [this] { updateMemoryStatus(); });
+            [this] {
+                updateMemoryStatus();
+                markLocalCloudDirty();
+            });
     connect(m_memoryExtractor, &MemoryExtractor::finished, this,
             [this] { updateMemoryStatus(); });
     connect(m_memoryRecall, &MemoryRecall::finished, this,
@@ -176,6 +195,10 @@ NoteManager::~NoteManager()
         disconnect(m_memoryRecall, nullptr, this, nullptr);
         m_memoryRecall->cancel();
     }
+    if (m_autoSyncDebounce)
+        m_autoSyncDebounce->stop();
+    if (m_autoSyncPoll)
+        m_autoSyncPoll->stop();
     if (m_cloudSync) {
         disconnect(m_cloudSync, nullptr, this, nullptr);
         delete m_cloudSync;
@@ -325,6 +348,9 @@ void NoteManager::load()
     }
     updateCounts();
     updateReminders();
+    refreshAutoSyncTimers();
+    if (m_cloudSettings.autoSync && m_cloudSettings.hasToken())
+        scheduleAutoCloudSync(kAutoSyncStartupDelayMs);
 }
 
 Note *NoteManager::findNote(const QString &id)
@@ -480,6 +506,7 @@ QString NoteManager::saveNoteAttachment(const QString &noteId, const QString &pa
     if (!saved.isEmpty()) {
         if (Note *stored = findNote(noteId))
             stored->attachments.append(saved);
+        markLocalCloudDirty();
     } else {
         qWarning() << "DNote: attachment failed:" << error;
     }
@@ -495,6 +522,7 @@ QString NoteManager::saveNoteImage(const QString &noteId, const QImage &image)
     if (!saved.isEmpty()) {
         if (Note *stored = findNote(noteId))
             stored->attachments.append(saved);
+        markLocalCloudDirty();
     } else {
         qWarning() << "DNote: image save failed:" << error;
     }
@@ -902,6 +930,7 @@ bool NoteManager::deleteNotePermanently(const QString &id)
     }
     if (m_memoryExtractor)
         m_memoryExtractor->forgetNote(id);
+    markLocalCloudDirty();
     closeWindow(id, false);
     for (int i = 0; i < m_notes.size(); ++i) {
         if (m_notes.at(i).id == id) {
@@ -1223,6 +1252,8 @@ void NoteManager::showPreferences()
                 m_cloudSync->cancel();
             setCloudStatus(QStringLiteral("正在取消云端操作…"));
         });
+        connect(m_preferencesWindow, &NotePreferencesHost::cloudAutoSyncChanged, this,
+                &NoteManager::setCloudAutoSync);
         connect(m_preferencesWindow, &NotePreferencesHost::newNoteRequested, this, [this] {
             if (m_preferencesWindow)
                 m_preferencesWindow->hide();
@@ -1373,6 +1404,7 @@ void NoteManager::showPreferences()
     m_preferencesWindow->setCloudSessionState(m_cloudSettings.serverUrl,
                                               m_cloudSettings.username,
                                               m_cloudSettings.hasToken(), cloudStatus);
+    m_preferencesWindow->setCloudAutoSync(m_cloudSettings.autoSync);
     m_preferencesWindow->setCloudBusy(m_cloudBusy);
     m_preferencesWindow->setUpdateAutoCheck(m_settings->autoCheckUpdates());
     m_preferencesWindow->setUpdateCurrentVersion(QStringLiteral(DNOTE_VERSION));
@@ -1982,6 +2014,7 @@ bool NoteManager::saveNote(Note &note)
         qWarning() << "DNote: save failed:" << error;
         return false;
     }
+    markLocalCloudDirty();
     return true;
 }
 
@@ -2292,6 +2325,10 @@ void NoteManager::quit()
     if (m_quitting)
         return;
     m_quitting = true;
+    if (m_autoSyncDebounce)
+        m_autoSyncDebounce->stop();
+    if (m_autoSyncPoll)
+        m_autoSyncPoll->stop();
     for (NoteWindowHost *window : m_windows) {
         window->setAllowClose(true);
         window->flushSave();
@@ -2352,15 +2389,17 @@ void NoteManager::setCloudStatus(const QString &message)
 
 void NoteManager::updateCloudUi(const QString &message)
 {
-    if (message.isEmpty())
-        return;
-    m_cloudStatusMessage = message;
+    if (!message.isEmpty())
+        m_cloudStatusMessage = message;
     if (!m_preferencesWindow)
         return;
     m_preferencesWindow->setCloudBusy(m_cloudBusy);
     m_preferencesWindow->setCloudSessionState(m_cloudSettings.serverUrl,
                                               m_cloudSettings.username,
-                                              m_cloudSettings.hasToken(), message);
+                                              m_cloudSettings.hasToken(),
+                                              message.isEmpty() ? m_cloudStatusMessage
+                                                                : message);
+    m_preferencesWindow->setCloudAutoSync(m_cloudSettings.autoSync);
 }
 
 void NoteManager::saveCloudSettings()
@@ -2370,6 +2409,162 @@ void NoteManager::saveCloudSettings()
     QString error;
     if (!m_cloudState->save(m_cloudSettings, &error))
         qWarning() << "DNote: cloud settings save failed:" << error;
+}
+
+void NoteManager::markLocalCloudDirty()
+{
+    if (m_cloudRestoreInProgress || m_quitting)
+        return;
+    ++m_localChangeGeneration;
+    const bool hadCloudState = m_cloudSettings.hasToken()
+        || !m_cloudSettings.serverUrl.isEmpty()
+        || !m_cloudSettings.username.isEmpty();
+    if (!m_cloudSettings.localDirty) {
+        m_cloudSettings.localDirty = true;
+        if (hadCloudState)
+            saveCloudSettings();
+    }
+    if (m_cloudSettings.autoSync && m_cloudSettings.hasToken() && !m_autoSyncPaused)
+        scheduleAutoCloudSync(kAutoSyncDebounceMs);
+}
+
+void NoteManager::scheduleAutoCloudSync(int delayMs)
+{
+    if (m_quitting || !m_autoSyncDebounce)
+        return;
+    if (!m_cloudSettings.autoSync || !m_cloudSettings.hasToken() || m_autoSyncPaused)
+        return;
+    m_autoSyncDebounce->start(std::max(0, delayMs));
+}
+
+void NoteManager::refreshAutoSyncTimers()
+{
+    const bool active = !m_quitting && m_cloudSettings.autoSync
+        && m_cloudSettings.hasToken() && !m_autoSyncPaused;
+    if (!active) {
+        if (m_autoSyncDebounce)
+            m_autoSyncDebounce->stop();
+        if (m_autoSyncPoll)
+            m_autoSyncPoll->stop();
+        return;
+    }
+    if (m_autoSyncPoll && !m_autoSyncPoll->isActive())
+        m_autoSyncPoll->start(kAutoSyncPollMs);
+}
+
+void NoteManager::pauseAutoCloudSync(const QString &message, bool notifyToast)
+{
+    const bool wasPaused = m_autoSyncPaused;
+    m_autoSyncPaused = true;
+    refreshAutoSyncTimers();
+    setCloudStatus(message);
+    if (notifyToast && !wasPaused && m_toast)
+        m_toast->showMessage(QStringLiteral("云同步冲突，已暂停自动同步"));
+}
+
+void NoteManager::requestAutoCloudSync()
+{
+    if (m_quitting || !m_cloudSync || !m_cloudSettings.autoSync
+        || !m_cloudSettings.hasToken() || m_autoSyncPaused
+        || m_cloudRestoreInProgress)
+        return;
+    if (m_cloudBusy || m_cloudConfirmPending || m_autoSyncInFlight) {
+        scheduleAutoCloudSync(kAutoSyncBusyRetryMs);
+        return;
+    }
+    if (m_transferRunning || m_transferDialog || m_newNoteDialog
+        || m_exportSelectionDialog)
+        return;
+    m_autoSyncInFlight = true;
+    setCloudStatus(QStringLiteral("正在检查云端同步状态…"));
+    m_cloudSync->checkStatus(m_cloudSettings.serverUrl, m_cloudSettings.token);
+}
+
+void NoteManager::onCloudStatusFinished(bool ok, const CloudSnapshotStatus &status,
+                                        const CloudError &error)
+{
+    m_autoSyncInFlight = false;
+    if (m_quitting || !m_cloudSettings.autoSync || !m_cloudSettings.hasToken()
+        || m_autoSyncPaused)
+        return;
+    if (!ok) {
+        if (error.code == QLatin1String("cancelled"))
+            return;
+        if (error.code == QLatin1String("unauthorized")) {
+            pauseAutoCloudSync(QStringLiteral("自动同步已暂停：登录已失效，请重新登录。"));
+            return;
+        }
+        setCloudStatus(QStringLiteral("自动同步检查失败：%1").arg(error.message));
+        return;
+    }
+    const qint64 baseRevision = m_cloudSettings.lastRevision;
+    if (!status.hasSnapshot) {
+        cloudUpload(true, true);
+        return;
+    }
+    if (status.revision == baseRevision) {
+        if (m_cloudSettings.localDirty) {
+            cloudUpload(false, true);
+            return;
+        }
+        setCloudStatus(QStringLiteral("自动同步已是最新：云端版本 %1").arg(status.revision));
+        return;
+    }
+    if (status.revision > baseRevision) {
+        if (!m_cloudSettings.localDirty) {
+            if (m_cloudConfirmPending || m_transferRunning || m_transferDialog
+                || m_newNoteDialog || m_exportSelectionDialog
+                || (dialogHost() && dialogHost()->active())) {
+                setCloudStatus(
+                    QStringLiteral("检测到云端新版本 %1，将在当前操作完成后自动同步。")
+                        .arg(status.revision));
+                return;
+            }
+            performCloudRestore(true);
+            return;
+        }
+        pauseAutoCloudSync(
+            QStringLiteral(
+                "自动同步已暂停：云端版本 %1 与本地未同步修改冲突，请手动选择上传或恢复。")
+                .arg(status.revision),
+            true);
+        return;
+    }
+    pauseAutoCloudSync(
+        QStringLiteral(
+            "自动同步已暂停：云端版本 %1 与本地记录版本 %2 不一致，请手动选择上传或恢复。")
+            .arg(status.revision)
+            .arg(baseRevision),
+        true);
+}
+
+void NoteManager::setCloudAutoSync(bool enabled)
+{
+    if (m_cloudSettings.autoSync == enabled) {
+        if (m_preferencesWindow)
+            m_preferencesWindow->setCloudAutoSync(enabled);
+        return;
+    }
+    m_cloudSettings.autoSync = enabled;
+    m_autoSyncPaused = false;
+    saveCloudSettings();
+    if (!enabled) {
+        refreshAutoSyncTimers();
+        if (m_cloudSync
+            && (m_cloudAutoUpload || m_cloudAutoRestore || m_autoSyncInFlight))
+            m_cloudSync->cancel();
+        setCloudStatus(QStringLiteral("已关闭自动同步。"));
+    } else {
+        refreshAutoSyncTimers();
+        if (m_cloudSettings.hasToken()) {
+            setCloudStatus(QStringLiteral("已开启自动同步，将自动检查云端更新。"));
+            scheduleAutoCloudSync(kAutoSyncStartupDelayMs);
+        } else {
+            setCloudStatus(QStringLiteral("已开启自动同步；登录后将自动同步。"));
+        }
+    }
+    if (m_preferencesWindow)
+        m_preferencesWindow->setCloudAutoSync(enabled);
 }
 
 void NoteManager::cloudLogin(const QString &serverUrl, const QString &username,
@@ -2384,6 +2579,10 @@ void NoteManager::cloudLogin(const QString &serverUrl, const QString &username,
     m_cloudBusy = true;
     if (m_preferencesWindow)
         m_preferencesWindow->setCloudBusy(true);
+    if (m_autoSyncDebounce)
+        m_autoSyncDebounce->stop();
+    if (m_autoSyncPoll)
+        m_autoSyncPoll->stop();
     setCloudStatus(registerAccount ? QStringLiteral("正在注册并登录…")
                                    : QStringLiteral("正在登录…"));
     if (registerAccount)
@@ -2404,6 +2603,7 @@ void NoteManager::onCloudAuthFinished(const QString &action, bool ok,
     }
     if (!ok) {
         setCloudStatus(QStringLiteral("登录失败：%1").arg(error.message));
+        refreshAutoSyncTimers();
         return;
     }
     const bool sameAccount = m_cloudSettings.serverUrl == session.serverUrl
@@ -2415,10 +2615,17 @@ void NoteManager::onCloudAuthFinished(const QString &action, bool ok,
     m_cloudSettings.expiresAt = session.expiresAt;
     m_cloudSettings.userId = session.userId;
     m_cloudSettings.lastRevision = previousRevision;
+    if (!sameAccount)
+        m_cloudSettings.localDirty = true;
+    m_autoSyncPaused = false;
+    m_autoSyncInFlight = false;
     saveCloudSettings();
     updateCloudUi(QStringLiteral("已登录 %1 @ %2 · 本地记录的云端版本 %3")
                       .arg(m_cloudSettings.username, m_cloudSettings.serverUrl)
                       .arg(m_cloudSettings.lastRevision));
+    refreshAutoSyncTimers();
+    if (m_cloudSettings.autoSync && m_cloudSettings.hasToken())
+        scheduleAutoCloudSync(kAutoSyncStartupDelayMs);
 }
 
 void NoteManager::cloudLogout()
@@ -2432,6 +2639,10 @@ void NoteManager::cloudLogout()
     m_cloudBusy = true;
     if (m_preferencesWindow)
         m_preferencesWindow->setCloudBusy(true);
+    if (m_autoSyncDebounce)
+        m_autoSyncDebounce->stop();
+    if (m_autoSyncPoll)
+        m_autoSyncPoll->stop();
     setCloudStatus(QStringLiteral("正在退出登录…"));
     m_cloudSync->logout(m_cloudSettings.serverUrl, m_cloudSettings.token);
 }
@@ -2445,31 +2656,49 @@ void NoteManager::onCloudLogoutFinished(bool ok, const CloudError &error)
     }
     if (!ok && error.code != QLatin1String("unauthorized")) {
         setCloudStatus(QStringLiteral("退出登录失败：%1").arg(error.message));
+        refreshAutoSyncTimers();
         return;
     }
     m_cloudSettings.clearSession();
+    m_autoSyncPaused = false;
+    m_autoSyncInFlight = false;
+    m_cloudAutoUpload = false;
+    m_cloudAutoRestore = false;
     saveCloudSettings();
+    refreshAutoSyncTimers();
     updateCloudUi(QStringLiteral("已退出登录。"));
 }
 
-void NoteManager::cloudUpload(bool overwrite)
+void NoteManager::cloudUpload(bool overwrite, bool autoSync)
 {
     if (m_cloudBusy || m_cloudConfirmPending || !m_cloudSync)
         return;
     if (!m_cloudSettings.hasToken()) {
-        setCloudStatus(QStringLiteral("请先登录云端账号。"));
+        if (!autoSync)
+            setCloudStatus(QStringLiteral("请先登录云端账号。"));
         return;
     }
+    if (!autoSync)
+        m_autoSyncPaused = false;
     for (NoteWindowHost *window : m_windows) {
         if (window)
             window->flushSave();
     }
+    if (m_autoSyncDebounce)
+        m_autoSyncDebounce->stop();
+    refreshAutoSyncTimers();
     m_cloudBusy = true;
+    m_cloudAutoUpload = autoSync;
+    m_cloudUploadGeneration = m_localChangeGeneration;
     m_cloudLastUploadOverwrite = overwrite;
     if (m_preferencesWindow)
         m_preferencesWindow->setCloudBusy(true);
-    setCloudStatus(overwrite ? QStringLiteral("正在覆盖上传云端快照…")
-                             : QStringLiteral("正在上传云端快照…"));
+    if (autoSync)
+        setCloudStatus(overwrite ? QStringLiteral("正在自动上传初始云端快照…")
+                                 : QStringLiteral("正在自动上传本地更改…"));
+    else
+        setCloudStatus(overwrite ? QStringLiteral("正在覆盖上传云端快照…")
+                                 : QStringLiteral("正在上传云端快照…"));
     m_cloudSync->uploadSnapshot(m_cloudSettings.serverUrl, m_cloudSettings.token,
                                 m_store->rootPath(), m_cloudSettings.lastRevision, overwrite);
 }
@@ -2477,17 +2706,55 @@ void NoteManager::cloudUpload(bool overwrite)
 void NoteManager::onCloudUploadFinished(bool ok, const CloudUploadResult &result,
                                         const CloudError &error)
 {
+    const bool autoTriggered = m_cloudAutoUpload;
+    m_cloudAutoUpload = false;
     m_cloudBusy = false;
     if (m_preferencesWindow)
         m_preferencesWindow->setCloudBusy(false);
     if (ok) {
         m_cloudSettings.lastRevision = result.revision;
+        m_cloudSettings.localDirty =
+            m_localChangeGeneration != m_cloudUploadGeneration;
+        m_autoSyncPaused = false;
         saveCloudSettings();
-        updateCloudUi(QStringLiteral("上传完成：云端版本 %1（便签 %2，记忆 %3，附件 %4）")
-                          .arg(result.revision)
-                          .arg(result.notes)
-                          .arg(result.memories)
-                          .arg(result.attachments));
+        updateCloudUi(autoTriggered
+                          ? QStringLiteral("自动同步完成：已上传云端版本 %1（便签 %2，记忆 %3，附件 %4）")
+                                .arg(result.revision)
+                                .arg(result.notes)
+                                .arg(result.memories)
+                                .arg(result.attachments)
+                          : QStringLiteral("上传完成：云端版本 %1（便签 %2，记忆 %3，附件 %4）")
+                                .arg(result.revision)
+                                .arg(result.notes)
+                                .arg(result.memories)
+                                .arg(result.attachments));
+        if (m_autoSyncDebounce)
+            m_autoSyncDebounce->stop();
+        refreshAutoSyncTimers();
+        if (m_cloudSettings.autoSync && m_cloudSettings.hasToken()
+            && m_cloudSettings.localDirty)
+            scheduleAutoCloudSync(kAutoSyncDebounceMs);
+        return;
+    }
+    if (autoTriggered) {
+        if (error.code == QLatin1String("cancelled")) {
+            setCloudStatus(m_cloudSettings.autoSync ? QStringLiteral("已取消自动同步。")
+                                                    : QStringLiteral("已关闭自动同步。"));
+            return;
+        }
+        if (error.code == QLatin1String("revision_conflict")) {
+            pauseAutoCloudSync(
+                QStringLiteral(
+                    "自动同步已暂停：云端版本 %1 与本地未同步修改冲突，请手动选择上传或恢复。")
+                    .arg(error.currentRevision),
+                true);
+            return;
+        }
+        if (error.code == QLatin1String("unauthorized")) {
+            pauseAutoCloudSync(QStringLiteral("自动同步已暂停：登录已失效，请重新登录。"));
+            return;
+        }
+        setCloudStatus(QStringLiteral("自动同步失败：%1").arg(error.message));
         return;
     }
     if (error.code == QLatin1String("revision_conflict") && !m_cloudLastUploadOverwrite) {
@@ -2552,7 +2819,7 @@ void NoteManager::cloudRestore()
         });
 }
 
-void NoteManager::performCloudRestore()
+void NoteManager::performCloudRestore(bool autoSync)
 {
     ++m_stateGeneration;
     cancelPendingConfirmDialogs();
@@ -2578,9 +2845,16 @@ void NoteManager::performCloudRestore()
     }
     m_dockRails.clear();
     m_cloudBusy = true;
+    m_cloudAutoRestore = autoSync;
+    m_autoSyncInFlight = false;
+    if (m_autoSyncDebounce)
+        m_autoSyncDebounce->stop();
+    if (!autoSync)
+        m_autoSyncPaused = false;
     if (m_preferencesWindow)
         m_preferencesWindow->setCloudBusy(true);
-    setCloudStatus(QStringLiteral("正在从云端恢复…"));
+    setCloudStatus(autoSync ? QStringLiteral("正在自动同步云端更新…")
+                            : QStringLiteral("正在从云端恢复…"));
     m_cloudSync->restoreSnapshot(m_cloudSettings.serverUrl, m_cloudSettings.token,
                                  m_store->rootPath());
 }
@@ -2588,26 +2862,48 @@ void NoteManager::performCloudRestore()
 void NoteManager::onCloudRestoreFinished(bool ok, const CloudRestoreResult &result,
                                          const CloudError &error)
 {
+    const bool autoTriggered = m_cloudAutoRestore;
+    m_cloudAutoRestore = false;
     m_cloudBusy = false;
     if (m_preferencesWindow)
         m_preferencesWindow->setCloudBusy(false);
     m_cloudRestoreInProgress = false;
     if (!ok) {
         reloadAfterCloudRestore();
-        setCloudStatus(QStringLiteral("恢复失败：%1").arg(error.message));
+        if (autoTriggered) {
+            if (error.code == QLatin1String("cancelled"))
+                setCloudStatus(m_cloudSettings.autoSync ? QStringLiteral("已取消自动同步。")
+                                                        : QStringLiteral("已关闭自动同步。"));
+            else
+                setCloudStatus(QStringLiteral("自动同步失败：%1").arg(error.message));
+        } else {
+            setCloudStatus(QStringLiteral("恢复失败：%1").arg(error.message));
+        }
+        refreshAutoSyncTimers();
         return;
     }
     m_cloudSettings.lastRevision = result.revision;
+    m_cloudSettings.localDirty = false;
+    m_autoSyncPaused = false;
     saveCloudSettings();
     reloadAfterCloudRestore();
-    updateCloudUi(QStringLiteral("恢复完成：云端版本 %1（便签 %2，记忆 %3，附件 %4）；本地备份：%5")
-                      .arg(result.revision)
-                      .arg(result.notes)
-                      .arg(result.memories)
-                      .arg(result.attachments)
-                      .arg(result.backupPath));
+    updateCloudUi(autoTriggered
+                      ? QStringLiteral("自动同步完成：已恢复云端版本 %1（便签 %2，记忆 %3，附件 %4）；本地备份：%5")
+                            .arg(result.revision)
+                            .arg(result.notes)
+                            .arg(result.memories)
+                            .arg(result.attachments)
+                            .arg(result.backupPath)
+                      : QStringLiteral("恢复完成：云端版本 %1（便签 %2，记忆 %3，附件 %4）；本地备份：%5")
+                            .arg(result.revision)
+                            .arg(result.notes)
+                            .arg(result.memories)
+                            .arg(result.attachments)
+                            .arg(result.backupPath));
+    refreshAutoSyncTimers();
     if (m_toast)
-        m_toast->showMessage(QStringLiteral("已从云端恢复"));
+        m_toast->showMessage(autoTriggered ? QStringLiteral("已自动同步云端更新")
+                                           : QStringLiteral("已从云端恢复"));
 }
 
 void NoteManager::reloadAfterCloudRestore()

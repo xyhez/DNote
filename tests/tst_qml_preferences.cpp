@@ -346,6 +346,7 @@ void TestQmlPreferences::loadsCleanlyAndExposesDom()
         QStringLiteral("cloudUploadButton"),
         QStringLiteral("cloudRestoreButton"),
         QStringLiteral("cloudCancelButton"),
+        QStringLiteral("cloudAutoSyncCheckbox"),
         QStringLiteral("updateCurrentVersionLabel"),
         QStringLiteral("updateStatusLabel"),
         QStringLiteral("updateNotesLabel"),
@@ -414,6 +415,8 @@ void TestQmlPreferences::loadsCleanlyAndExposesDom()
                  ->property("enabled").toBool());
     QVERIFY(!findByObjectName(window, QStringLiteral("cloudCancelButton"))
                  ->property("enabled").toBool());
+    QVERIFY(findByObjectName(window, QStringLiteral("cloudAutoSyncCheckbox"))
+                ->property("checked").toBool());
 
     QCOMPARE(findByObjectName(window, QStringLiteral("aiStatusLabel"))
                  ->property("text").toString(),
@@ -1394,6 +1397,7 @@ void TestQmlPreferences::cloudSyncControlsAndSignals()
     QSignalSpy uploadSpy(&window, &QmlPreferencesWindow::cloudUploadRequested);
     QSignalSpy restoreSpy(&window, &QmlPreferencesWindow::cloudRestoreRequested);
     QSignalSpy cancelSpy(&window, &QmlPreferencesWindow::cloudCancelRequested);
+    QSignalSpy autoSyncSpy(&window, &QmlPreferencesWindow::cloudAutoSyncChanged);
 
     QObject *serverEdit = findByObjectName(window, QStringLiteral("cloudServerEdit"));
     QObject *userEdit = findByObjectName(window, QStringLiteral("cloudUserEdit"));
@@ -1405,8 +1409,11 @@ void TestQmlPreferences::cloudSyncControlsAndSignals()
     QObject *upload = findByObjectName(window, QStringLiteral("cloudUploadButton"));
     QObject *restore = findByObjectName(window, QStringLiteral("cloudRestoreButton"));
     QObject *cancel = findByObjectName(window, QStringLiteral("cloudCancelButton"));
+    QObject *autoSyncBox = findByObjectName(window, QStringLiteral("cloudAutoSyncCheckbox"));
     QVERIFY(serverEdit && userEdit && passwordEdit && statusLabel);
-    QVERIFY(login && registerButton && logout && upload && restore && cancel);
+    QVERIFY(login && registerButton && logout && upload && restore && cancel && autoSyncBox);
+    QVERIFY(autoSyncBox->property("checked").toBool());
+    QVERIFY(model->cloudAutoSync());
 
     QVERIFY(passwordEdit->property("passwordMode").toBool());
     QCOMPARE(serverEdit->property("text").toString(),
@@ -1449,6 +1456,21 @@ void TestQmlPreferences::cloudSyncControlsAndSignals()
     QCOMPARE(uploadSpy.count(), 0);
     QCOMPARE(restoreSpy.count(), 0);
 
+    QVERIFY(invokeClick(autoSyncBox));
+    QCOMPARE(autoSyncSpy.count(), 1);
+    QCOMPARE(autoSyncSpy.takeFirst().at(0).toBool(), false);
+    QVERIFY(!autoSyncBox->property("checked").toBool());
+    QVERIFY(!model->cloudAutoSync());
+    QVERIFY(invokeClick(autoSyncBox));
+    QCOMPARE(autoSyncSpy.count(), 1);
+    QCOMPARE(autoSyncSpy.takeFirst().at(0).toBool(), true);
+    QVERIFY(autoSyncBox->property("checked").toBool());
+    QVERIFY(model->cloudAutoSync());
+    window.setCloudAutoSync(false);
+    QVERIFY(!autoSyncBox->property("checked").toBool());
+    window.setCloudAutoSync(true);
+    QVERIFY(autoSyncBox->property("checked").toBool());
+
     window.setCloudBusy(true);
     QVERIFY(!serverEdit->property("enabled").toBool());
     QVERIFY(!userEdit->property("enabled").toBool());
@@ -1458,6 +1480,7 @@ void TestQmlPreferences::cloudSyncControlsAndSignals()
     QVERIFY(!logout->property("enabled").toBool());
     QVERIFY(!upload->property("enabled").toBool());
     QVERIFY(!restore->property("enabled").toBool());
+    QVERIFY(!autoSyncBox->property("enabled").toBool());
     QVERIFY(cancel->property("enabled").toBool());
 
     window.setCloudCancelEnabled(false);
@@ -1473,6 +1496,7 @@ void TestQmlPreferences::cloudSyncControlsAndSignals()
     QVERIFY(cancel->property("enabled").toBool());
     window.setCloudBusy(false);
     QVERIFY(serverEdit->property("enabled").toBool());
+    QVERIFY(autoSyncBox->property("enabled").toBool());
     QVERIFY(!cancel->property("enabled").toBool());
 
     window.setCloudSessionState(QStringLiteral("https://8.141.113.19"),

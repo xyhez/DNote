@@ -71,6 +71,11 @@ public:
                          const QString &storeRoot);
 
     /**
+     * @brief 查询云端当前快照版本状态（只读，不上传也不下载快照）。
+     */
+    void checkStatus(const QString &serverUrl, const QString &token);
+
+    /**
      * @brief Requests cancellation of the current operation.
      */
     void cancel();
@@ -97,6 +102,11 @@ signals:
      * @brief Emitted after snapshot restore finishes.
      */
     void restoreFinished(bool ok, const CloudRestoreResult &result, const CloudError &error);
+
+    /**
+     * @brief 云端状态查询完成后发出。
+     */
+    void statusFinished(bool ok, const CloudSnapshotStatus &status, const CloudError &error);
 
     /**
      * @brief Human-readable progress/status updates from the worker thread.

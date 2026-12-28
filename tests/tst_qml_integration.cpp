@@ -28,6 +28,7 @@
 #include "fakecloud.h"
 #include "memory/MemoryExtractor.h"
 #include "memory/MemoryStore.h"
+#include "sync/CloudSnapshotStore.h"
 #include "sync/CloudSyncState.h"
 #include "update/UpdateService.h"
 
@@ -441,6 +442,9 @@ private slots:
     void noteManagerCloudRestoreConfirmGuard();
     void noteManagerCloudRestoreCancelsDialogsAndValidatesStaleConfirms();
     void noteManagerCloudUploadConflictConfirm();
+    void noteManagerAutoCloudSyncUploadsChanges();
+    void noteManagerAutoCloudSyncRestoresRemoteWhenClean();
+    void noteManagerAutoCloudSyncPausesOnConflict();
     void noteManagerQuitWhileExpanded();
     void noteManagerEmptyStoreAndStaleAttachmentDelete();
     void noteManagerStoreUsesFlushedQmlEditorContent();
@@ -2196,6 +2200,8 @@ void TestQmlIntegration::noteManagerCloudRestoreConfirmGuard()
     cloudSettings.serverUrl = QStringLiteral("http://127.0.0.1:9");
     cloudSettings.username = QStringLiteral("tester");
     cloudSettings.token = QStringLiteral("test-token");
+    cloudSettings.autoSync = false;
+    cloudSettings.localDirty = false;
     QVERIFY(CloudSyncState(cloudStatePath).save(cloudSettings));
 
     {
@@ -2257,6 +2263,8 @@ void TestQmlIntegration::noteManagerCloudRestoreCancelsDialogsAndValidatesStaleC
     cloudSettings.serverUrl = serverUrl;
     cloudSettings.username = QStringLiteral("alice");
     cloudSettings.token = QStringLiteral("token-test");
+    cloudSettings.autoSync = false;
+    cloudSettings.localDirty = false;
     QVERIFY(CloudSyncState(cloudStatePath).save(cloudSettings));
     cloud.tokens.insert(QStringLiteral("token-test"), QStringLiteral("alice"));
     cloud.userIds.insert(QStringLiteral("alice"), QStringLiteral("user-1"));
@@ -2394,6 +2402,8 @@ void TestQmlIntegration::noteManagerCloudUploadConflictConfirm()
     cloudSettings.serverUrl = serverUrl;
     cloudSettings.username = QStringLiteral("alice");
     cloudSettings.token = QStringLiteral("token-test");
+    cloudSettings.autoSync = false;
+    cloudSettings.localDirty = false;
     QVERIFY(CloudSyncState(cloudStatePath).save(cloudSettings));
     cloud.tokens.insert(QStringLiteral("token-test"), QStringLiteral("alice"));
     cloud.userIds.insert(QStringLiteral("alice"), QStringLiteral("user-1"));
@@ -2464,6 +2474,264 @@ void TestQmlIntegration::noteManagerCloudUploadConflictConfirm()
         QCOMPARE(cloud.revisions.value(QStringLiteral("alice")), 4);
         QVERIFY2(qmlRuntimeOf(manager)->loadErrors().isEmpty(),
                  qPrintable(describeErrors(qmlRuntimeOf(manager)->loadErrors())));
+    }
+    closeNoteWindows();
+}
+
+void TestQmlIntegration::noteManagerAutoCloudSyncUploadsChanges()
+{
+    fakecloud::FakeCloud cloud;
+    MockHttpServer server;
+    server.responder = [&](const QByteArray &body) { return cloud.handle(server, body); };
+    QVERIFY(server.listen());
+    const QString serverUrl = QStringLiteral("http://127.0.0.1:%1").arg(server.port());
+
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    NoteStore store(directory.path() + QStringLiteral("/data"));
+    Settings settings(directory.path() + QStringLiteral("/DNote.conf"));
+    settings.setFirstRun(false);
+    const Note note = makeNote(QStringLiteral("auto-upload-note"),
+                               QStringLiteral("auto upload"));
+    QVERIFY(store.save(note));
+    const QString cloudStatePath = directory.path() + QStringLiteral("/config/cloud.json");
+    CloudSyncSettings cloudSettings;
+    cloudSettings.serverUrl = serverUrl;
+    cloudSettings.username = QStringLiteral("alice");
+    cloudSettings.token = QStringLiteral("token-test");
+    cloudSettings.autoSync = true;
+    cloudSettings.localDirty = true;
+    QVERIFY(CloudSyncState(cloudStatePath).save(cloudSettings));
+    cloud.tokens.insert(QStringLiteral("token-test"), QStringLiteral("alice"));
+    cloud.userIds.insert(QStringLiteral("alice"), QStringLiteral("user-1"));
+
+    {
+        NoteManager manager(&store, &settings, nullptr, cloudStatePath);
+        manager.load();
+        manager.showPreferences();
+        QmlPreferencesWindow *preferences = manager.findChild<QmlPreferencesWindow *>();
+        QVERIFY(preferences);
+        PreferencesViewModel *model = preferencesModel(preferences);
+        QVERIFY(model);
+        QVERIFY(model->cloudAutoSync());
+
+        // 启动后自动检查到云端没有快照，上传本地初始快照。
+        QTRY_VERIFY_WITH_TIMEOUT(cloud.revisions.value(QStringLiteral("alice")) == 1, 8000);
+        QTRY_VERIFY_WITH_TIMEOUT(
+            cloudStatusMessage(preferences).contains(QStringLiteral("自动同步完成：已上传云端版本 1")),
+            8000);
+        CloudSyncSettings saved;
+        QVERIFY(CloudSyncState(cloudStatePath).load(&saved));
+        QCOMPARE(saved.lastRevision, 1);
+        QVERIFY(!saved.localDirty);
+        QVERIFY(saved.autoSync);
+
+        // 本地修改经过防抖后自动上传新版本。
+        manager.createNote(NoteColor::Blue);
+        QCOMPARE(manager.notes().size(), 2);
+        QTRY_VERIFY_WITH_TIMEOUT(cloud.revisions.value(QStringLiteral("alice")) == 2, 8000);
+        QTRY_VERIFY_WITH_TIMEOUT(
+            cloudStatusMessage(preferences).contains(QStringLiteral("自动同步完成：已上传云端版本 2")),
+            8000);
+        QVERIFY(CloudSyncState(cloudStatePath).load(&saved));
+        QCOMPARE(saved.lastRevision, 2);
+        QVERIFY(!saved.localDirty);
+
+        // 关闭自动同步立即持久化，后续本地修改不再自动上传。
+        model->toggleCloudAutoSync();
+        QVERIFY(!model->cloudAutoSync());
+        QVERIFY(CloudSyncState(cloudStatePath).load(&saved));
+        QVERIFY(!saved.autoSync);
+        manager.createNote(NoteColor::Mint);
+        QCOMPARE(manager.notes().size(), 3);
+        QTest::qWait(4000);
+        QCoreApplication::processEvents();
+        QCOMPARE(cloud.revisions.value(QStringLiteral("alice")), 2);
+        QVERIFY(CloudSyncState(cloudStatePath).load(&saved));
+        QVERIFY(saved.localDirty);
+    }
+    closeNoteWindows();
+}
+
+void TestQmlIntegration::noteManagerAutoCloudSyncRestoresRemoteWhenClean()
+{
+    fakecloud::FakeCloud cloud;
+    MockHttpServer server;
+    server.responder = [&](const QByteArray &body) { return cloud.handle(server, body); };
+    QVERIFY(server.listen());
+    const QString serverUrl = QStringLiteral("http://127.0.0.1:%1").arg(server.port());
+
+    QTemporaryDir remoteDirectory;
+    QVERIFY(remoteDirectory.isValid());
+    NoteStore remoteStore(remoteDirectory.path());
+    const Note remoteNote = makeNote(QStringLiteral("auto-remote-note"),
+                                     QStringLiteral("remote auto sync"));
+    QVERIFY(remoteStore.save(remoteNote));
+    CloudExportData exportData;
+    QString exportError;
+    QVERIFY2(CloudSnapshotStore::exportSnapshot(remoteStore.rootPath(), QStringLiteral("test"),
+                                                &exportData, &exportError),
+             qPrintable(exportError));
+    cloud.snapshots.insert(QStringLiteral("alice"), exportData.manifestJson);
+    cloud.revisions.insert(QStringLiteral("alice"), 2);
+    cloud.snapshotShas.insert(QStringLiteral("alice"),
+                              CloudSnapshotCodec::sha256Hex(exportData.manifestJson));
+    cloud.snapshotUpdated.insert(QStringLiteral("alice"),
+                                 QStringLiteral("2026-12-28T00:00:00Z"));
+    cloud.tokens.insert(QStringLiteral("token-test"), QStringLiteral("alice"));
+    cloud.userIds.insert(QStringLiteral("alice"), QStringLiteral("user-1"));
+
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    NoteStore store(directory.path() + QStringLiteral("/data"));
+    Settings settings(directory.path() + QStringLiteral("/DNote.conf"));
+    settings.setFirstRun(false);
+    const Note localNote = makeNote(QStringLiteral("auto-local-old"),
+                                    QStringLiteral("local old"));
+    QVERIFY(store.save(localNote));
+    const QString cloudStatePath = directory.path() + QStringLiteral("/config/cloud.json");
+    CloudSyncSettings cloudSettings;
+    cloudSettings.serverUrl = serverUrl;
+    cloudSettings.username = QStringLiteral("alice");
+    cloudSettings.token = QStringLiteral("token-test");
+    cloudSettings.lastRevision = 1;
+    cloudSettings.autoSync = true;
+    cloudSettings.localDirty = false;
+    QVERIFY(CloudSyncState(cloudStatePath).save(cloudSettings));
+
+    {
+        NoteManager manager(&store, &settings, nullptr, cloudStatePath);
+        manager.load();
+        manager.showPreferences();
+        QmlPreferencesWindow *preferences = manager.findChild<QmlPreferencesWindow *>();
+        QVERIFY(preferences);
+
+        // 本地干净且云端版本更新时，自动恢复云端快照。
+        QTRY_VERIFY_WITH_TIMEOUT(
+            cloudStatusMessage(preferences).contains(QStringLiteral("自动同步完成：已恢复云端版本 2")),
+            8000);
+        QCOMPARE(cloud.revisions.value(QStringLiteral("alice")), 2);
+        QCOMPARE(manager.notes().size(), 1);
+        QCOMPARE(manager.notes().first().id, remoteNote.id);
+        QVERIFY(visibleWindowFor(manager, remoteNote.id));
+        CloudSyncSettings saved;
+        QVERIFY(CloudSyncState(cloudStatePath).load(&saved));
+        QCOMPARE(saved.lastRevision, 2);
+        QVERIFY(!saved.localDirty);
+        QVERIFY(saved.autoSync);
+    }
+    closeNoteWindows();
+}
+
+void TestQmlIntegration::noteManagerAutoCloudSyncPausesOnConflict()
+{
+    fakecloud::FakeCloud cloud;
+    MockHttpServer server;
+    server.responder = [&](const QByteArray &body) { return cloud.handle(server, body); };
+    QVERIFY(server.listen());
+    const QString serverUrl = QStringLiteral("http://127.0.0.1:%1").arg(server.port());
+
+    QTemporaryDir remoteDirectory;
+    QVERIFY(remoteDirectory.isValid());
+    NoteStore remoteStore(remoteDirectory.path());
+    const Note remoteNote = makeNote(QStringLiteral("auto-conflict-remote"),
+                                     QStringLiteral("remote conflict"));
+    QVERIFY(remoteStore.save(remoteNote));
+    CloudExportData exportData;
+    QString exportError;
+    QVERIFY2(CloudSnapshotStore::exportSnapshot(remoteStore.rootPath(), QStringLiteral("test"),
+                                                &exportData, &exportError),
+             qPrintable(exportError));
+    cloud.snapshots.insert(QStringLiteral("alice"), exportData.manifestJson);
+    cloud.revisions.insert(QStringLiteral("alice"), 2);
+    cloud.snapshotShas.insert(QStringLiteral("alice"),
+                              CloudSnapshotCodec::sha256Hex(exportData.manifestJson));
+    cloud.snapshotUpdated.insert(QStringLiteral("alice"),
+                                 QStringLiteral("2026-12-28T00:00:00Z"));
+    cloud.tokens.insert(QStringLiteral("token-test"), QStringLiteral("alice"));
+    cloud.userIds.insert(QStringLiteral("alice"), QStringLiteral("user-1"));
+
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    NoteStore store(directory.path() + QStringLiteral("/data"));
+    Settings settings(directory.path() + QStringLiteral("/DNote.conf"));
+    settings.setFirstRun(false);
+    const Note localNote = makeNote(QStringLiteral("auto-conflict-local"),
+                                    QStringLiteral("local conflict"));
+    QVERIFY(store.save(localNote));
+    const QString cloudStatePath = directory.path() + QStringLiteral("/config/cloud.json");
+    CloudSyncSettings cloudSettings;
+    cloudSettings.serverUrl = serverUrl;
+    cloudSettings.username = QStringLiteral("alice");
+    cloudSettings.token = QStringLiteral("token-test");
+    cloudSettings.lastRevision = 1;
+    cloudSettings.autoSync = true;
+    cloudSettings.localDirty = true;
+    QVERIFY(CloudSyncState(cloudStatePath).save(cloudSettings));
+
+    {
+        NoteManager manager(&store, &settings, nullptr, cloudStatePath);
+        manager.load();
+        manager.showPreferences();
+        QmlPreferencesWindow *preferences = manager.findChild<QmlPreferencesWindow *>();
+        QVERIFY(preferences);
+        PreferencesViewModel *model = preferencesModel(preferences);
+        QVERIFY(model);
+
+        // 本地有未同步修改且云端出现新版本：暂停自动同步，不覆盖任一侧。
+        QTRY_VERIFY_WITH_TIMEOUT(
+            cloudStatusMessage(preferences).contains(
+                QStringLiteral("自动同步已暂停：云端版本 2 与本地未同步修改冲突")),
+            8000);
+        QCOMPARE(cloud.revisions.value(QStringLiteral("alice")), 2);
+        QCOMPARE(manager.notes().size(), 1);
+        QCOMPARE(manager.notes().first().id, localNote.id);
+        CloudSyncSettings saved;
+        QVERIFY(CloudSyncState(cloudStatePath).load(&saved));
+        QCOMPARE(saved.lastRevision, 1);
+        QVERIFY(saved.localDirty);
+        QVERIFY(saved.autoSync);
+
+        const int requestsAfterPause = cloud.requestCount;
+        QTest::qWait(2500);
+        QCoreApplication::processEvents();
+        QCOMPARE(cloud.requestCount, requestsAfterPause);
+
+        // 关闭自动同步后不再请求；重新开启会再次检查并继续保持冲突暂停。
+        model->toggleCloudAutoSync();
+        QVERIFY(!model->cloudAutoSync());
+        QVERIFY(CloudSyncState(cloudStatePath).load(&saved));
+        QVERIFY(!saved.autoSync);
+        const int disabledRequests = cloud.requestCount;
+        QTest::qWait(2000);
+        QCoreApplication::processEvents();
+        QCOMPARE(cloud.requestCount, disabledRequests);
+        model->toggleCloudAutoSync();
+        QVERIFY(model->cloudAutoSync());
+        QTRY_VERIFY_WITH_TIMEOUT(cloud.requestCount > disabledRequests, 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(
+            cloudStatusMessage(preferences).contains(QStringLiteral("自动同步已暂停：云端版本 2")),
+            5000);
+
+        // 手动确认覆盖上传后清除冲突暂停，后续本地修改可自动上传。
+        QmlDialogService *service = qmlRuntimeOf(manager)->dialogService();
+        QVERIFY(service);
+        preferences->cloudUploadRequested();
+        QTRY_VERIFY_WITH_TIMEOUT(
+            service->active() && service->title() == QStringLiteral("云端版本冲突"), 5000);
+        service->accept();
+        QTRY_VERIFY_WITH_TIMEOUT(cloud.revisions.value(QStringLiteral("alice")) == 3, 8000);
+        QTRY_VERIFY_WITH_TIMEOUT(
+            cloudStatusMessage(preferences).contains(QStringLiteral("上传完成：云端版本 3")),
+            8000);
+        QVERIFY(CloudSyncState(cloudStatePath).load(&saved));
+        QCOMPARE(saved.lastRevision, 3);
+        QVERIFY(!saved.localDirty);
+        manager.createNote(NoteColor::Pink);
+        QTRY_VERIFY_WITH_TIMEOUT(cloud.revisions.value(QStringLiteral("alice")) == 4, 8000);
+        QVERIFY(CloudSyncState(cloudStatePath).load(&saved));
+        QCOMPARE(saved.lastRevision, 4);
+        QVERIFY(!saved.localDirty);
     }
     closeNoteWindows();
 }

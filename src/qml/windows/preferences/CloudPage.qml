@@ -66,6 +66,16 @@ Item {
                     onEdited: (value) => preferencesModel.setCloudPassword(value)
                 }
             }
+            PrefsRow {
+                title: qsTr("自动云同步")
+                description: qsTr("登录后默认开启：本地修改自动上传；云端有新版本且本地没有未同步修改时自动恢复；双方都有修改时会暂停并提示手动处理。")
+                PrefsToggle {
+                    objectName: "cloudAutoSyncCheckbox"
+                    checked: preferencesModel.cloudAutoSync
+                    enabled: !preferencesModel.cloudBusy
+                    onClicked: preferencesModel.toggleCloudAutoSync()
+                }
+            }
 
             Item {
                 width: parent.width
@@ -163,7 +173,7 @@ Item {
                     x: 20
                     y: 0
                     width: parent.width - 40
-                    text: qsTr("上传前会先检查云端版本，若云端已有新版本会询问是否覆盖；恢复会用云端快照替换本地便签、记忆和图片，当前数据会先备份到 backup/cloud-restore-*。")
+                    text: qsTr("上传前会先检查云端版本，若云端已有新版本会询问是否覆盖；恢复会用云端快照替换本地便签、记忆和图片，当前数据会先备份到 backup/cloud-restore-*。开启自动云同步后，会在本地修改或云端更新时自动双向同步，双方都有修改时暂停并提示手动处理。")
                     color: "#989898"
                     font.pixelSize: 11
                     wrapMode: Text.Wrap

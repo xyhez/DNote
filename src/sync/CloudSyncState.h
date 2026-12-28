@@ -13,6 +13,10 @@ struct CloudSyncSettings {
     QDateTime expiresAt;
     QString userId;
     qint64 lastRevision = 0;
+    // 自动同步开关：旧配置缺省与首次登录后默认开启，可由用户在功能中心关闭。
+    bool autoSync = true;
+    // 本地相对上次同步是否存在未上传修改；旧配置缺省按有修改处理，避免自动恢复误覆盖本地。
+    bool localDirty = true;
 
     /**
      * @brief Returns whether a non-empty login token is stored.

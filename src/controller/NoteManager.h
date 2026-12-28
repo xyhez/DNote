@@ -190,6 +190,7 @@ public:
     virtual void setCloudStatusMessage(const QString &message) = 0;
     virtual void setCloudBusy(bool busy) = 0;
     virtual void setCloudCancelEnabled(bool enabled) = 0;
+    virtual void setCloudAutoSync(bool enabled) = 0;
     virtual void clearCloudPassword() = 0;
     virtual void setUpdateAutoCheck(bool enabled) = 0;
     virtual void setUpdateCurrentVersion(const QString &version) = 0;
@@ -230,6 +231,7 @@ signals:
     void cloudUploadRequested();
     void cloudRestoreRequested();
     void cloudCancelRequested();
+    void cloudAutoSyncChanged(bool enabled);
     void checkUpdateRequested();
     void downloadUpdateRequested();
     void cancelUpdateDownloadRequested();
@@ -797,9 +799,15 @@ private:
     void cloudLogin(const QString &serverUrl, const QString &username, const QString &password,
                     bool registerAccount);
     void cloudLogout();
-    void cloudUpload(bool overwrite);
+    void cloudUpload(bool overwrite, bool autoSync = false);
     void cloudRestore();
-    void performCloudRestore();
+    void performCloudRestore(bool autoSync = false);
+    void setCloudAutoSync(bool enabled);
+    void markLocalCloudDirty();
+    void scheduleAutoCloudSync(int delayMs);
+    void requestAutoCloudSync();
+    void refreshAutoSyncTimers();
+    void pauseAutoCloudSync(const QString &message, bool notifyToast = false);
     void raiseTransferDialog();
     void warnDeleteFailed();
     void chooseExportDirectory(const QStringList &noteIds);
@@ -808,6 +816,7 @@ private:
     void onCloudAuthFinished(const QString &action, bool ok, const CloudAuthSession &session,
                              const CloudError &error);
     void onCloudLogoutFinished(bool ok, const CloudError &error);
+    void onCloudStatusFinished(bool ok, const CloudSnapshotStatus &status, const CloudError &error);
     void onCloudUploadFinished(bool ok, const CloudUploadResult &result, const CloudError &error);
     void onCloudRestoreFinished(bool ok, const CloudRestoreResult &result, const CloudError &error);
     void saveCloudSettings();
@@ -862,6 +871,14 @@ private:
     bool m_cloudBusy = false;
     bool m_cloudLastUploadOverwrite = false;
     bool m_cloudRestoreInProgress = false;
+    QTimer *m_autoSyncDebounce = nullptr;
+    QTimer *m_autoSyncPoll = nullptr;
+    bool m_autoSyncInFlight = false;
+    bool m_autoSyncPaused = false;
+    bool m_cloudAutoUpload = false;
+    bool m_cloudAutoRestore = false;
+    quint64 m_localChangeGeneration = 0;
+    quint64 m_cloudUploadGeneration = 0;
     UpdateService *m_updateService = nullptr;
     UpdateInstaller *m_updateInstaller = nullptr;
     UpdateInfo m_availableUpdate;

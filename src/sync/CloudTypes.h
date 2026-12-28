@@ -132,5 +132,6 @@ struct CloudRestoreResult {
 
 Q_DECLARE_METATYPE(CloudError)
 Q_DECLARE_METATYPE(CloudAuthSession)
+Q_DECLARE_METATYPE(CloudSnapshotStatus)
 Q_DECLARE_METATYPE(CloudUploadResult)
 Q_DECLARE_METATYPE(CloudRestoreResult)

@@ -80,6 +80,9 @@ bool CloudSyncState::load(CloudSyncSettings *settings, QString *error) const
     if (revisionValue.isDouble() && revisionValue.toDouble() >= 0) {
         result.lastRevision = static_cast<qint64>(revisionValue.toDouble());
     }
+    // 新字段缺省兼容旧配置：自动同步默认开启，本地修改默认视为未同步。
+    result.autoSync = object.value(QStringLiteral("autoSync")).toBool(true);
+    result.localDirty = object.value(QStringLiteral("localDirty")).toBool(true);
     if (settings)
         *settings = result;
     if (error)
@@ -106,6 +109,8 @@ bool CloudSyncState::save(const CloudSyncSettings &settings, QString *error) con
                       : QString());
     object.insert(QStringLiteral("lastRevision"),
                   static_cast<double>(settings.lastRevision));
+    object.insert(QStringLiteral("autoSync"), settings.autoSync);
+    object.insert(QStringLiteral("localDirty"), settings.localDirty);
     const QByteArray payload = QJsonDocument(object).toJson(QJsonDocument::Indented);
 
     QSaveFile file(m_filePath);

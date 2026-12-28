@@ -305,6 +305,8 @@ public:
                 &NotePreferencesHost::cloudRestoreRequested);
         connect(m_window, &QmlPreferencesWindow::cloudCancelRequested, this,
                 &NotePreferencesHost::cloudCancelRequested);
+        connect(m_window, &QmlPreferencesWindow::cloudAutoSyncChanged, this,
+                &NotePreferencesHost::cloudAutoSyncChanged);
         connect(m_window, &QmlPreferencesWindow::checkUpdateRequested, this,
                 &NotePreferencesHost::checkUpdateRequested);
         connect(m_window, &QmlPreferencesWindow::downloadUpdateRequested, this,
@@ -440,6 +442,11 @@ public:
     {
         if (m_window)
             m_window->setCloudCancelEnabled(enabled);
+    }
+    void setCloudAutoSync(bool enabled) override
+    {
+        if (m_window)
+            m_window->setCloudAutoSync(enabled);
     }
     void clearCloudPassword() override
     {

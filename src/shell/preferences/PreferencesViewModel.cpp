@@ -809,6 +809,23 @@ void PreferencesViewModel::setCloudCancelEnabled(bool enabled)
     emit cloudCancelEnabledChanged();
 }
 
+void PreferencesViewModel::setCloudAutoSync(bool enabled)
+{
+    if (m_cloudAutoSync == enabled)
+        return;
+    m_cloudAutoSync = enabled;
+    emit cloudAutoSyncValueChanged();
+}
+
+void PreferencesViewModel::toggleCloudAutoSync()
+{
+    if (m_cloudBusy)
+        return;
+    const bool next = !m_cloudAutoSync;
+    setCloudAutoSync(next);
+    emit cloudAutoSyncChanged(next);
+}
+
 void PreferencesViewModel::clearCloudPassword()
 {
     if (m_cloudPassword.isEmpty())

@@ -372,6 +372,8 @@ public:
                     std::shared_ptr<std::atomic_bool> cancel);
     void doLogout(const QString &serverUrl, const QString &token,
                   std::shared_ptr<std::atomic_bool> cancel);
+    void doStatus(const QString &serverUrl, const QString &token,
+                  std::shared_ptr<std::atomic_bool> cancel);
     void doUpload(const QString &serverUrl, const QString &token, const QString &storeRoot,
                   qint64 baseRevision, bool overwrite,
                   std::shared_ptr<std::atomic_bool> cancel);
@@ -382,6 +384,7 @@ signals:
     void authFinished(const QString &action, bool ok, const CloudAuthSession &session,
                       const CloudError &error);
     void logoutFinished(bool ok, const CloudError &error);
+    void statusFinished(bool ok, const CloudSnapshotStatus &status, const CloudError &error);
     void uploadFinished(bool ok, const CloudUploadResult &result, const CloudError &error);
     void restoreFinished(bool ok, const CloudRestoreResult &result, const CloudError &error);
     void progressChanged(const QString &message);
@@ -539,6 +542,41 @@ void CloudWorker::doLogout(const QString &serverUrl, const QString &token,
         return;
     }
     emit logoutFinished(true, CloudError());
+}
+
+void CloudWorker::doStatus(const QString &serverUrl, const QString &token,
+                           std::shared_ptr<std::atomic_bool> cancel)
+{
+    QString normalized;
+    QString urlError;
+    if (!CloudSyncService::normalizeServerUrl(serverUrl, &normalized, &urlError)) {
+        CloudError error;
+        error.code = QStringLiteral("invalid_url");
+        error.message = urlError;
+        emit statusFinished(false, CloudSnapshotStatus(), error);
+        return;
+    }
+    QNetworkAccessManager manager;
+    // NoteServer 直连，避免本机系统代理导致连接失败。
+    manager.setProxy(QNetworkProxy::NoProxy);
+    if (cancel && cancel->load()) {
+        emit statusFinished(false, CloudSnapshotStatus(), cancelledError());
+        return;
+    }
+    const HttpResponse response = performHttp(
+        manager, HttpMethod::Get, QUrl(normalized + QStringLiteral("/api/v1/sync/status")),
+        authHeaders(token), {}, 15000, 64 * 1024, cancel);
+    if (!response.ok) {
+        emit statusFinished(false, CloudSnapshotStatus(), errorFromHttp(response));
+        return;
+    }
+    CloudSnapshotStatus status;
+    CloudError parseError;
+    if (!parseStatusJson(response.body, &status, &parseError)) {
+        emit statusFinished(false, CloudSnapshotStatus(), parseError);
+        return;
+    }
+    emit statusFinished(true, status, CloudError());
 }
 
 void CloudWorker::doUpload(const QString &serverUrl, const QString &token,
@@ -904,6 +942,7 @@ CloudSyncService::CloudSyncService(QObject *parent)
 {
     qRegisterMetaType<CloudError>("CloudError");
     qRegisterMetaType<CloudAuthSession>("CloudAuthSession");
+    qRegisterMetaType<CloudSnapshotStatus>("CloudSnapshotStatus");
     qRegisterMetaType<CloudUploadResult>("CloudUploadResult");
     qRegisterMetaType<CloudRestoreResult>("CloudRestoreResult");
 
@@ -913,6 +952,7 @@ CloudSyncService::CloudSyncService(QObject *parent)
     connect(m_thread, &QThread::finished, m_worker, &QObject::deleteLater);
     connect(m_worker, &CloudWorker::authFinished, this, &CloudSyncService::authFinished);
     connect(m_worker, &CloudWorker::logoutFinished, this, &CloudSyncService::logoutFinished);
+    connect(m_worker, &CloudWorker::statusFinished, this, &CloudSyncService::statusFinished);
     connect(m_worker, &CloudWorker::uploadFinished, this, &CloudSyncService::uploadFinished);
     connect(m_worker, &CloudWorker::restoreFinished, this, &CloudSyncService::restoreFinished);
     connect(m_worker, &CloudWorker::progressChanged, this, &CloudSyncService::progressChanged);
@@ -1044,6 +1084,19 @@ void CloudSyncService::restoreSnapshot(const QString &serverUrl, const QString &
         worker,
         [worker, serverUrl, token, storeRoot, cancel]() {
             worker->doRestore(serverUrl, token, storeRoot, cancel);
+        },
+        Qt::QueuedConnection);
+}
+
+void CloudSyncService::checkStatus(const QString &serverUrl, const QString &token)
+{
+    m_cancel->store(false);
+    auto cancel = m_cancel;
+    CloudWorker *worker = m_worker;
+    QMetaObject::invokeMethod(
+        worker,
+        [worker, serverUrl, token, cancel]() {
+            worker->doStatus(serverUrl, token, cancel);
         },
         Qt::QueuedConnection);
 }

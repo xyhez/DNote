@@ -27,10 +27,10 @@ DNote 是桌面便签应用 [DSticky](https://juejin.cn/post/7685559824034316339
 - 边缘条：点击顶栏收纳按钮或把便签拖到屏幕边缘都会收纳；边缘条本身可拖动，松手吸附最近屏幕边缘；悬停收纳标签会显示与 Win 分支一致的预览卡片（纸色竖条 + 两行正文摘要），随标签位置展开并限制在屏幕工作区内，离开、拖动或点击时隐藏。
 - 托盘菜单：Linux 使用 DDE SNI（`org.kde.StatusNotifierItem`），Windows 使用系统托盘图标；右键菜单包含“功能中心”“关于 DNote”“退出”。新建便签、显示/隐藏全部、便签库、回忆便签、导入 Markdown、导入文件夹到便签库、导出 Markdown 与退出均集中在功能中心内。Windows 托盘左键/右键弹出菜单，双击新建便签。
 - 单实例：再次启动通过本地 socket/命名管道发送命令，不重复开进程；支持 `--new`、`--show-all`、`--hide-all`、`--toggle`、`--library`（`--archive` 为兼容别名）、`--import-library <目录>`、`--preferences`、`--recall`、`--quit`。Windows 单实例 key 按当前用户 SID 隔离。
-- 功能中心：深色侧边栏 + 内容卡片布局，侧边栏底部显示版本号与退出按钮。包含“便签与操作”（新建便签、显示/隐藏全部、便签库、回忆便签）、“便签库”（内嵌文件夹树与便签列表，可在功能中心内查看/删除便签）、“导入与导出”（Markdown 导入、文件夹导入便签库、Markdown 导出）、“通用”（默认正文字体、边缘收纳）、“快捷键”（Alt+1/2/3、Ctrl+I 回忆、Alt+6 功能中心）、“数据”（数据目录与数量）、“AI 与记忆”（OpenCode provider/model、划词翻译/翻译讲解快捷键、便签记忆开关与整理状态）、“云同步”（账号登录/注册/退出，手动上传与从云端恢复）、“软件更新”（当前版本、检查更新、自动检查开关、版本说明、下载进度、安装并重启、跳过此版本）。
+- 功能中心：深色侧边栏 + 内容卡片布局，侧边栏底部显示版本号与退出按钮。包含“便签与操作”（新建便签、显示/隐藏全部、便签库、回忆便签）、“便签库”（内嵌文件夹树与便签列表，可在功能中心内查看/删除便签）、“导入与导出”（Markdown 导入、文件夹导入便签库、Markdown 导出）、“通用”（默认正文字体、边缘收纳）、“快捷键”（Alt+1/2/3、Ctrl+I 回忆、Alt+6 功能中心）、“数据”（数据目录与数量）、“AI 与记忆”（OpenCode provider/model、划词翻译/翻译讲解快捷键、便签记忆开关与整理状态）、“云同步”（账号登录/注册/退出，自动云同步开关，手动上传与从云端恢复）、“软件更新”（当前版本、检查更新、自动检查开关、版本说明、下载进度、安装并重启、跳过此版本）。
 - 联网更新：默认从自建 NoteServer 的 `/api/v1/update/latest` 获取更新清单，安装包由 NoteServer 的 `/downloads/` 托管。应用启动 5 秒后后台静默检查（可在“功能中心 → 软件更新”关闭，24 小时冷却，自动检查失败只记日志）；用户点击“检查更新”可随时手动检查。下载采用空闲超时（收到数据即重置），下载到系统临时目录并校验大小与 SHA-256；Windows 在清单提供匹配当前版本的 `delta` 增量包时只下载变更文件（否则回退完整包），退出后运行 PowerShell 脚本按相对路径覆盖安装目录并重启；Linux deb 通过 `pkexec apt-get install -y` 安装后重启；点击“跳过此版本”只抑制该版本的自动提示，安装或更新清单问题会在页面提示。更新接口与实现细节见 `docs/更新功能架构指导.md`。
-- 云同步：可选使用账号 + 密码连接自建 NoteServer，把便签、抽取状态、已整理记忆与图片附件作为带版本校验的快照上传；恢复时先下载并校验全部数据，备份本地 `dnote.db` 与附件后再原子替换，并可重建本地记忆检索索引。密码不落盘，登录令牌存于独立 `cloud.json`；不做后台自动上传。协议与使用细节见 `docs/云同步方案.md`。
-- 本地优先：无需账号即可离线使用；云端同步仅在用户于“功能中心 → 云同步”手动点击登录/上传/恢复时触发；无广告/统计。
+- 云同步：可选使用账号 + 密码连接自建 NoteServer，把便签、抽取状态、已整理记忆与图片附件作为带版本校验的快照上传；恢复时先下载并校验全部数据，备份本地 `dnote.db` 与附件后再原子替换，并可重建本地记忆检索索引。密码不落盘，登录令牌存于独立 `cloud.json`；登录后自动云同步默认开启，本地修改自动上传，云端新版本在本地干净时自动恢复，双方都有修改时暂停并提示手动处理。协议与使用细节见 `docs/云同步方案.md`。
+- 本地优先：无需账号即可离线使用；云同步仅在登录并启用自动云同步、或用户在“功能中心 → 云同步”手动操作时触发；无广告/统计。
 
 ## 构建与运行
 
@@ -128,7 +128,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\package-windows.ps1 -QtPrefix
 - 设置：`~/.config/DNote/DNote.conf`；设置 `XDG_CONFIG_HOME` 时为 `$XDG_CONFIG_HOME/DNote/DNote.conf`
 - 日志：`~/.local/share/DNote/logs/dnote.log`（超过 5 MiB 时轮转为 `dnote.1.log`～`dnote.3.log`）
 - AI 选择：`~/.config/DNote/ai.json`（仅保存所选 OpenCode provider/model，不含 Key）
-- 云同步：`~/.config/DNote/cloud.json`（保存服务器地址、账号、登录令牌与上次同步版本，不含密码；恢复备份在 `~/.local/share/DNote/backup/cloud-restore-<时间戳>/`）
+- 云同步：`~/.config/DNote/cloud.json`（保存服务器地址、账号、登录令牌、自动同步开关与本地未同步标记，不含密码；恢复备份在 `~/.local/share/DNote/backup/cloud-restore-<时间戳>/`）
 
 ### Windows
 
@@ -138,7 +138,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\package-windows.ps1 -QtPrefix
 - 设置：`%APPDATA%\DNote\DNote.conf`
 - 日志：`%LOCALAPPDATA%\DNote\logs\dnote.log`（超过 5 MiB 时轮转为 `dnote.1.log`～`dnote.3.log`）
 - AI 选择：`%APPDATA%\DNote\ai.json`（仅保存所选 OpenCode provider/model，不含 Key）
-- 云同步：`%APPDATA%\DNote\cloud.json`（保存服务器地址、账号、登录令牌与上次同步版本，不含密码；恢复备份在 `%LOCALAPPDATA%\DNote\backup\cloud-restore-<时间戳>/`）
+- 云同步：`%APPDATA%\DNote\cloud.json`（保存服务器地址、账号、登录令牌、自动同步开关与本地未同步标记，不含密码；恢复备份在 `%LOCALAPPDATA%\DNote\backup\cloud-restore-<时间戳>/`）
 - OpenCode 配置：默认 `%USERPROFILE%\.config\opencode\opencode.json`，也支持 `%APPDATA%\opencode\`、`%LOCALAPPDATA%\opencode\`、`XDG_CONFIG_HOME`、`OPENCODE_CONFIG`（配置文件路径）和 `OPENCODE_CONFIG_DIR`（配置目录）。找不到配置时功能中心 AI 页会显示缺失路径和配置提示。
 
 ## 平台说明

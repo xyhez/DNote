@@ -249,6 +249,35 @@ RestoreOutcome waitRestore(CloudSyncService &service, const std::function<void()
     return outcome;
 }
 
+struct StatusOutcome
+{
+    bool got = false;
+    bool ok = false;
+    CloudSnapshotStatus status;
+    CloudError error;
+};
+
+StatusOutcome waitStatus(CloudSyncService &service, const std::function<void()> &trigger,
+                         int timeoutMs = 5000)
+{
+    StatusOutcome outcome;
+    QEventLoop loop;
+    QObject::connect(&service, &CloudSyncService::statusFinished, &loop,
+                     [&](bool ok, const CloudSnapshotStatus &status, const CloudError &error) {
+                         outcome.got = true;
+                         outcome.ok = ok;
+                         outcome.status = status;
+                         outcome.error = error;
+                         loop.quit();
+                     });
+    QTimer::singleShot(timeoutMs, &loop, &QEventLoop::quit);
+    trigger();
+    loop.exec();
+    if (!outcome.got)
+        outcome.error.code = QStringLiteral("test_timeout");
+    return outcome;
+}
+
 } // namespace
 
 using namespace fakecloud;
@@ -490,6 +519,8 @@ private slots:
         QVERIFY2(state.load(&loaded, &error), qPrintable(error));
         QVERIFY(!loaded.hasToken());
         QVERIFY(loaded.serverUrl.isEmpty());
+        QVERIFY(loaded.autoSync);
+        QVERIFY(loaded.localDirty);
 
         CloudSyncSettings settings;
         settings.serverUrl = QStringLiteral("https://8.141.113.19");
@@ -499,6 +530,8 @@ private slots:
                                                    Qt::ISODateWithMs);
         settings.userId = uuidString();
         settings.lastRevision = 7;
+        settings.autoSync = false;
+        settings.localDirty = false;
         QVERIFY2(state.save(settings, &error), qPrintable(error));
         QVERIFY(QFileInfo::exists(path));
         QFile file(path);
@@ -519,21 +552,78 @@ private slots:
         QCOMPARE(loaded.token, settings.token);
         QCOMPARE(loaded.userId, settings.userId);
         QCOMPARE(loaded.lastRevision, settings.lastRevision);
+        QCOMPARE(loaded.autoSync, settings.autoSync);
+        QCOMPARE(loaded.localDirty, settings.localDirty);
         QVERIFY(loaded.expiresAt.isValid());
 
         loaded.clearSession();
         QVERIFY(!loaded.hasToken());
         QCOMPARE(loaded.username, settings.username);
+        QCOMPARE(loaded.autoSync, settings.autoSync);
+        QCOMPARE(loaded.localDirty, settings.localDirty);
         QVERIFY2(reloaded.save(loaded, &error), qPrintable(error));
         CloudSyncSettings loggedOut;
         QVERIFY(reloaded.load(&loggedOut, &error));
         QVERIFY(!loggedOut.hasToken());
         QCOMPARE(loggedOut.username, settings.username);
+        QCOMPARE(loggedOut.autoSync, settings.autoSync);
+        QCOMPARE(loggedOut.localDirty, settings.localDirty);
 
         QVERIFY2(reloaded.clear(&error), qPrintable(error));
         QVERIFY(!QFileInfo::exists(path));
         QVERIFY(reloaded.load(&loggedOut, &error));
         QVERIFY(!loggedOut.hasToken());
+    }
+
+    void statusQuerySuccessAndErrors()
+    {
+        FakeCloud cloud;
+        MockHttpServer server;
+        server.responder = [&](const QByteArray &body) { return cloud.handle(server, body); };
+        QVERIFY(server.listen());
+        const QString url = QStringLiteral("http://127.0.0.1:%1").arg(server.port());
+
+        CloudSyncService service;
+        AuthOutcome registered = waitAuth(service, [&] {
+            service.registerAccount(url, QStringLiteral("Alice"),
+                                    QStringLiteral("secret-pass-1"));
+        });
+        QVERIFY(registered.got);
+        QVERIFY2(registered.ok, qPrintable(registered.error.message));
+
+        StatusOutcome empty = waitStatus(service, [&] {
+            service.checkStatus(url, registered.session.token);
+        });
+        QVERIFY(empty.got);
+        QVERIFY2(empty.ok, qPrintable(empty.error.message));
+        QVERIFY(!empty.status.hasSnapshot);
+        QCOMPARE(empty.status.revision, 0);
+
+        cloud.snapshots.insert(QStringLiteral("alice"), QByteArrayLiteral("{}"));
+        cloud.revisions.insert(QStringLiteral("alice"), 5);
+        cloud.snapshotShas.insert(QStringLiteral("alice"), QStringLiteral("deadbeef"));
+        StatusOutcome snapshot = waitStatus(service, [&] {
+            service.checkStatus(url, registered.session.token);
+        });
+        QVERIFY(snapshot.got);
+        QVERIFY2(snapshot.ok, qPrintable(snapshot.error.message));
+        QVERIFY(snapshot.status.hasSnapshot);
+        QCOMPARE(snapshot.status.revision, 5);
+
+        StatusOutcome unauthorized = waitStatus(service, [&] {
+            service.checkStatus(url, QStringLiteral("bad-token"));
+        });
+        QVERIFY(unauthorized.got);
+        QVERIFY(!unauthorized.ok);
+        QCOMPARE(unauthorized.error.code, QStringLiteral("unauthorized"));
+
+        StatusOutcome invalid = waitStatus(service, [&] {
+            service.checkStatus(QStringLiteral("http://example.com"),
+                                registered.session.token);
+        });
+        QVERIFY(invalid.got);
+        QVERIFY(!invalid.ok);
+        QCOMPARE(invalid.error.code, QStringLiteral("invalid_url"));
     }
 
     void exportRejectsBadAttachments()
