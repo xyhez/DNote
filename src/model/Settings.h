@@ -1,7 +1,10 @@
 #pragma once
 
+#include "PrivacyContent.h"
+
 #include <QDateTime>
 #include <QKeySequence>
+#include <QList>
 #include <QSettings>
 #include <QString>
 
@@ -96,6 +99,23 @@ public:
      * @brief Restores all shortcuts to their factory defaults.
      */
     void restoreShortcutDefaults();
+
+    /**
+     * @brief Returns the configured boss-key privacy content entries.
+     */
+    QList<PrivacyEntry> privacyEntries() const;
+
+    /**
+     * @brief Stores the boss-key privacy content entries and persists them.
+     */
+    void setPrivacyEntries(const QList<PrivacyEntry> &entries);
+
+    /**
+     * @brief Updates one privacy entry's saved reading progress.
+     * @param id Entry identifier.
+     * @param progress Normalized scroll position, clamped to [0, 1].
+     */
+    void setPrivacyProgress(const QString &id, double progress);
 
     /**
      * @brief Returns whether dragging a note to a screen edge docks it.

@@ -2,6 +2,7 @@
 
 #include "ai/AiTypes.h"
 #include "model/Note.h"
+#include "model/PrivacyContent.h"
 
 #include <QImage>
 #include <QKeySequence>
@@ -16,12 +17,14 @@ class AiResultPopup;
 class EditorToolBar;
 class NoteEditor;
 class NoteTopBar;
+class PrivacyView;
 class ReminderPopup;
 class QLabel;
 class QKeyEvent;
 class QEnterEvent;
 class QHideEvent;
 class QShortcut;
+class QStackedWidget;
 
 /**
  * @brief Frameless note window containing the top bar, editor and toolbar.
@@ -123,6 +126,39 @@ public:
      */
     AiResultPopup *aiPopup() const { return m_aiPopup; }
 
+    /**
+     * @brief Shows boss-key privacy content over the editor without touching the note.
+     * @param text File text to display.
+     * @param format Plain text or Markdown rendering.
+     * @param progress Normalized scroll position to restore.
+     * @return true when the privacy overlay became active.
+     */
+    bool showPrivacyContent(const QString &text, PrivacyFormat format, double progress);
+
+    /**
+     * @brief Shows a large privacy file in incremental chunks over the editor.
+     * @param filePath Source .txt / .md / .markdown file.
+     * @param progress Normalized reading progress to restore.
+     * @param error Optional output with the failure reason.
+     */
+    bool showPrivacyFile(const QString &filePath, double progress, QString *error = nullptr);
+
+    /**
+     * @brief Hides the privacy overlay and restores the original editor state.
+     * @return The final normalized reading progress.
+     */
+    double hidePrivacyContent();
+
+    /**
+     * @brief Returns whether the privacy overlay is currently visible.
+     */
+    bool isPrivacyActive() const { return m_privacyActive; }
+
+    /**
+     * @brief Returns the current normalized privacy reading progress.
+     */
+    double privacyProgress() const;
+
 signals:
     /**
      * @brief Requests saving a note snapshot.
@@ -175,6 +211,16 @@ signals:
      * @brief Reports that the note was copied to the clipboard as Markdown.
      */
     void markdownCopied();
+
+    /**
+     * @brief Reports debounced privacy content scroll progress while it is shown.
+     */
+    void privacyProgressChanged(double progress);
+
+    /**
+     * @brief Reports that the window hid or closed while privacy content was shown.
+     */
+    void privacyInterrupted(double progress);
 
 protected:
     /**
@@ -342,6 +388,11 @@ private:
     void updateReminderLabel();
 
     /**
+     * @brief Applies the note palette and body font to the privacy viewer.
+     */
+    void applyPrivacyStyle();
+
+    /**
      * @brief Refreshes toolbar checked states from the editor cursor.
      */
     void updateFormatState();
@@ -370,6 +421,8 @@ private:
     QString m_defaultFontFamily;
     NoteTopBar *m_topBar = nullptr;
     NoteEditor *m_editor = nullptr;
+    QStackedWidget *m_editorStack = nullptr;
+    PrivacyView *m_privacyView = nullptr;
     EditorToolBar *m_toolBar = nullptr;
     ReminderPopup *m_reminderPopup = nullptr;
     QLabel *m_reminderLabel = nullptr;
@@ -391,6 +444,7 @@ private:
     bool m_active = false;
     bool m_chromeVisible = true;
     bool m_editing = false;
+    bool m_privacyActive = false;
     std::function<QString(const QString &)> m_fileSaver;
     std::function<QString(const QImage &)> m_imageSaver;
 

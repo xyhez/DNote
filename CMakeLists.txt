@@ -1,5 +1,5 @@
 ﻿cmake_minimum_required(VERSION 3.21)
-project(DNote VERSION 0.6.64 LANGUAGES CXX)
+project(DNote VERSION 0.6.68 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -95,6 +95,7 @@ target_link_libraries(dnote_util PUBLIC Qt6::Core PRIVATE tiny_log)
 add_library(dnote_model STATIC
     src/model/Note.cpp
     src/model/NoteStore.cpp
+    src/model/PrivacyContent.cpp
     src/model/Settings.cpp
     src/model/SqliteConnection.cpp
     src/controller/ReminderScheduler.cpp
@@ -164,6 +165,7 @@ add_executable(DNote
     src/ui/NoteWindow.cpp
     src/ui/OverlayWindow.cpp
     src/ui/PreferencesWindow.cpp
+    src/ui/PrivacyView.cpp
     src/ui/RecallWindow.cpp
     src/ui/ReminderPopup.cpp
     src/ui/SlashMenu.cpp
@@ -298,6 +300,7 @@ add_executable(tst_notemanager tests/tst_notemanager.cpp
     src/ui/NoteWindow.cpp
     src/ui/OverlayWindow.cpp
     src/ui/PreferencesWindow.cpp
+    src/ui/PrivacyView.cpp
     src/ui/RecallWindow.cpp
     src/ui/ReminderPopup.cpp
     src/ui/SlashMenu.cpp
@@ -322,6 +325,51 @@ target_include_directories(tst_notemanager PRIVATE
 )
 add_test(NAME tst_notemanager COMMAND tst_notemanager)
 set_tests_properties(tst_notemanager PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
+add_executable(tst_privacy tests/tst_privacy.cpp
+    resources/dnote.qrc
+    src/controller/AiController.cpp
+    src/controller/MarkdownTransfer.cpp
+    src/controller/NoteManager.cpp
+    src/ui/AiResultPopup.cpp
+    src/ui/LibraryWindow.cpp
+    src/ui/ColorDot.cpp
+    src/ui/DockRail.cpp
+    src/ui/EditorToolBar.cpp
+    src/ui/ExportSelectionDialog.cpp
+    src/ui/IconButton.cpp
+    src/ui/IconFactory.cpp
+    src/ui/NewNoteLocationDialog.cpp
+    src/ui/NoteEditor.cpp
+    src/ui/NoteTopBar.cpp
+    src/ui/NoteWindow.cpp
+    src/ui/OverlayWindow.cpp
+    src/ui/PreferencesWindow.cpp
+    src/ui/PrivacyView.cpp
+    src/ui/RecallWindow.cpp
+    src/ui/ReminderPopup.cpp
+    src/ui/SlashMenu.cpp
+    src/ui/Theme.cpp
+    src/ui/Toast.cpp
+    src/ui/TransferProgressDialog.cpp
+)
+target_link_libraries(tst_privacy PRIVATE
+    dnote_platform
+    dnote_model
+    dnote_ai
+    dnote_memory
+    dnote_sync
+    dnote_update
+    Qt6::Widgets
+    Qt6::Svg
+    Qt6::Test
+)
+target_include_directories(tst_privacy PRIVATE
+    ${DNOTE_INCLUDE_DIRS}
+    ${CMAKE_CURRENT_BINARY_DIR}/generated
+)
+add_test(NAME tst_privacy COMMAND tst_privacy)
+set_tests_properties(tst_privacy PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
 if(UNIX AND NOT APPLE)
     # The tray contract is verified offline: the test checks the wire signatures,

@@ -1,6 +1,7 @@
 #include "platform/linux/X11GlobalHotkey.h"
 
 #include <QDebug>
+#include <QHash>
 #include <QSet>
 #include <QStringList>
 
@@ -160,12 +161,22 @@ void X11HotkeyWorker::run()
     }
 
     QSet<int> pressedKeys;
+    QHash<int, QString> activeGrabs;
+    const auto releaseKey = [this, &pressedKeys, &activeGrabs](int keycode) {
+        pressedKeys.remove(keycode);
+        const auto active = activeGrabs.find(keycode);
+        if (active == activeGrabs.end())
+            return;
+        const QString action = active.value();
+        activeGrabs.erase(active);
+        emit released(action);
+    };
     while (!m_stop) {
         while (XPending(display)) {
             XEvent event;
             XNextEvent(display, &event);
             if (event.type == KeyRelease) {
-                pressedKeys.remove(event.xkey.keycode);
+                releaseKey(event.xkey.keycode);
                 continue;
             }
             if (event.type != KeyPress)
@@ -176,13 +187,38 @@ void X11HotkeyWorker::run()
             for (const Grab &grab : grabs) {
                 if (event.xkey.keycode == grab.keycode && state == grab.modifiers) {
                     pressedKeys.insert(event.xkey.keycode);
+                    activeGrabs.insert(event.xkey.keycode, grab.action);
                     emit triggered(grab.action);
+                    emit pressed(grab.action);
                     break;
                 }
             }
         }
+        // XGrabKey releases are normally delivered to the grabbing client, but
+        // some window managers swallow them. Poll the physical keyboard state
+        // so a held boss key always releases the privacy overlay.
+        if (!activeGrabs.isEmpty()) {
+            char keys[32] = {};
+            XQueryKeymap(display, keys);
+            QList<int> releasedCodes;
+            for (auto it = activeGrabs.cbegin(); it != activeGrabs.cend(); ++it) {
+                const int code = it.key();
+                const bool down = code >= 0 && code < 256
+                    && (keys[code / 8] & (1 << (code % 8))) != 0;
+                if (!down)
+                    releasedCodes.append(code);
+            }
+            for (int code : releasedCodes)
+                releaseKey(code);
+        }
         msleep(15);
     }
+
+    const QStringList stillHeld = activeGrabs.values();
+    activeGrabs.clear();
+    pressedKeys.clear();
+    for (const QString &action : stillHeld)
+        emit released(action);
 
     for (const Grab &grab : grabs) {
         const unsigned int extra[] = {0, LockMask, Mod2Mask, LockMask | Mod2Mask,
@@ -200,6 +236,8 @@ X11GlobalHotkey::X11GlobalHotkey(QObject *parent)
 {
     m_worker = new X11HotkeyWorker(this);
     connect(m_worker, &X11HotkeyWorker::triggered, this, &GlobalHotkey::triggered);
+    connect(m_worker, &X11HotkeyWorker::pressed, this, &GlobalHotkey::pressed);
+    connect(m_worker, &X11HotkeyWorker::released, this, &GlobalHotkey::released);
 }
 
 X11GlobalHotkey::~X11GlobalHotkey()

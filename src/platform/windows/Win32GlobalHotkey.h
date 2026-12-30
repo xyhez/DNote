@@ -4,6 +4,9 @@
 
 #include <QAbstractNativeEventFilter>
 #include <QHash>
+#include <QSet>
+
+class QTimer;
 
 /**
  * @brief Windows global shortcut backend using RegisterHotKey.
@@ -23,7 +26,12 @@ public:
                            qintptr *result) override;
 
 private:
+    void pollReleased();
+
     QHash<int, QString> m_active;
+    QHash<int, int> m_activeVirtualKeys;
+    QSet<int> m_pressedIds;
+    QTimer *m_releaseTimer = nullptr;
     QString m_lastError;
     bool m_filterInstalled = false;
 };

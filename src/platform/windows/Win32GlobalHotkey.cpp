@@ -4,6 +4,7 @@
 #include <QDebug>
 #include <QMetaObject>
 #include <QStringList>
+#include <QTimer>
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -77,6 +78,9 @@ UINT keyToVirtualKey(int key)
 Win32GlobalHotkey::Win32GlobalHotkey(QObject *parent)
     : GlobalHotkey(parent)
 {
+    m_releaseTimer = new QTimer(this);
+    m_releaseTimer->setInterval(30);
+    connect(m_releaseTimer, &QTimer::timeout, this, &Win32GlobalHotkey::pollReleased);
 }
 
 Win32GlobalHotkey::~Win32GlobalHotkey()
@@ -108,6 +112,7 @@ bool Win32GlobalHotkey::start(const QMap<QString, QKeySequence> &bindings)
             continue;
         }
         m_active.insert(id, it.key());
+        m_activeVirtualKeys.insert(id, static_cast<int>(vk));
     }
 
     if (!m_active.isEmpty() && !m_filterInstalled && QCoreApplication::instance()) {
@@ -123,13 +128,40 @@ bool Win32GlobalHotkey::start(const QMap<QString, QKeySequence> &bindings)
 
 void Win32GlobalHotkey::stop()
 {
+    if (m_releaseTimer)
+        m_releaseTimer->stop();
+    const QList<int> pressed = m_pressedIds.values();
+    m_pressedIds.clear();
+    for (int id : pressed) {
+        const auto it = m_active.constFind(id);
+        if (it != m_active.cend())
+            emit released(it.value());
+    }
     for (auto it = m_active.cbegin(); it != m_active.cend(); ++it)
         UnregisterHotKey(nullptr, it.key());
     m_active.clear();
+    m_activeVirtualKeys.clear();
     if (m_filterInstalled && QCoreApplication::instance()) {
         QCoreApplication::instance()->removeNativeEventFilter(this);
         m_filterInstalled = false;
     }
+}
+
+void Win32GlobalHotkey::pollReleased()
+{
+    const QList<int> pressed = m_pressedIds.values();
+    for (int id : pressed) {
+        const int vk = m_activeVirtualKeys.value(id, 0);
+        const bool down = vk != 0 && (GetAsyncKeyState(vk) & 0x8000) != 0;
+        if (down)
+            continue;
+        m_pressedIds.remove(id);
+        const auto it = m_active.constFind(id);
+        if (it != m_active.cend())
+            emit released(it.value());
+    }
+    if (m_pressedIds.isEmpty() && m_releaseTimer)
+        m_releaseTimer->stop();
 }
 
 QString Win32GlobalHotkey::lastError() const
@@ -146,14 +178,22 @@ bool Win32GlobalHotkey::nativeEventFilter(const QByteArray &eventType, void *mes
     const MSG *msg = static_cast<const MSG *>(message);
     if (!msg || msg->message != WM_HOTKEY)
         return false;
-    const auto it = m_active.constFind(static_cast<int>(msg->wParam));
+    const int id = static_cast<int>(msg->wParam);
+    const auto it = m_active.constFind(id);
     if (it == m_active.cend())
         return false;
     const QString action = it.value();
+    if (!m_pressedIds.contains(id)) {
+        m_pressedIds.insert(id);
+        if (m_releaseTimer)
+            m_releaseTimer->start();
+    }
     // Dispatch through the event queue so shortcut handlers run outside the
     // native message callback, matching the Linux worker-thread behavior.
-    QMetaObject::invokeMethod(this, [this, action] { emit triggered(action); },
-                              Qt::QueuedConnection);
+    QMetaObject::invokeMethod(this, [this, action] {
+        emit triggered(action);
+        emit pressed(action);
+    }, Qt::QueuedConnection);
     return true;
 }
 

@@ -24,6 +24,8 @@ public:
 
 signals:
     void triggered(const QString &action);
+    void pressed(const QString &action);
+    void released(const QString &action);
 
 protected:
     void run() override;

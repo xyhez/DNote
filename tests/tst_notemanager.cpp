@@ -4085,6 +4085,10 @@ private slots:
         manifest.insert(QStringLiteral("arch"), UpdateService::currentArch());
         manifest.insert(QStringLiteral("releaseNotes"), QStringLiteral("修复若干问题"));
         const QString deltaFileName = QStringLiteral("DNote-9.9.9-from-delta.bin");
+        const QString expectedDownloadFileName =
+            UpdateService::currentPlatform() == QLatin1String("windows")
+            ? deltaFileName
+            : QUrl(packageUrl).fileName();
         QJsonObject delta;
         delta.insert(QStringLiteral("fromVersion"), QStringLiteral(DNOTE_VERSION));
         delta.insert(QStringLiteral("url"), serverUrl + QStringLiteral("/downloads/")
@@ -4181,10 +4185,10 @@ private slots:
         QVERIFY(installButton->isVisible());
         QVERIFY(!downloadButton->isVisible());
         // Do not click install in tests: it would spawn the platform installer.
-        QVERIFY(server.lastRequestLine.contains(deltaFileName.toUtf8()));
+        QVERIFY(server.lastRequestLine.contains(expectedDownloadFileName.toUtf8()));
         QVERIFY(QFileInfo::exists(QDir(QDir::tempPath())
                                       .filePath(QStringLiteral("DNote-updates/")
-                                                + deltaFileName)));
+                                                + expectedDownloadFileName)));
 
         // Skip is available while an update is offered; re-check and skip it.
         checkButton->click();
@@ -4207,7 +4211,7 @@ private slots:
         QCOMPARE(server.requests.size(), requestsBefore);
 
         QFile::remove(QDir(QDir::tempPath())
-                          .filePath(QStringLiteral("DNote-updates/") + deltaFileName));
+                          .filePath(QStringLiteral("DNote-updates/") + expectedDownloadFileName));
         preferences->hide();
     }
 };

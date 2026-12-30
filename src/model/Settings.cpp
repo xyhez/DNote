@@ -3,6 +3,11 @@
 #include "util/Paths.h"
 
 #include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QJsonParseError>
+#include <QSet>
 
 Settings::Settings(const QString &filePath)
     : m_filePath(filePath.isEmpty() ? Paths::configFile() : filePath)
@@ -109,6 +114,90 @@ void Settings::restoreShortcutDefaults()
 {
     m_settings.remove(QStringLiteral("shortcuts"));
     m_settings.sync();
+}
+
+QList<PrivacyEntry> Settings::privacyEntries() const
+{
+    QList<PrivacyEntry> entries;
+    QSet<QString> seenIds;
+    const QString json =
+        m_settings.value(QStringLiteral("privacy/entries")).toString().trimmed();
+    if (json.isEmpty())
+        return entries;
+    QJsonParseError parseError;
+    const QJsonDocument document = QJsonDocument::fromJson(json.toUtf8(), &parseError);
+    if (parseError.error != QJsonParseError::NoError || !document.isArray())
+        return entries;
+    const QJsonArray array = document.array();
+    for (const QJsonValue &value : array) {
+        if (!value.isObject())
+            continue;
+        const QJsonObject object = value.toObject();
+        const QString id = object.value(QStringLiteral("id")).toString().trimmed();
+        const QString filePath =
+            object.value(QStringLiteral("filePath")).toString().trimmed();
+        if (id.isEmpty() || filePath.isEmpty() || seenIds.contains(id))
+            continue;
+        seenIds.insert(id);
+        PrivacyEntry entry;
+        entry.id = id;
+        entry.filePath = filePath;
+        entry.shortcut = QKeySequence::fromString(
+            object.value(QStringLiteral("shortcut")).toString(),
+            QKeySequence::PortableText);
+        const double progress = object.value(QStringLiteral("progress")).toDouble(0.0);
+        entry.progress = qBound(0.0, progress, 1.0);
+        entries.append(entry);
+    }
+    return entries;
+}
+
+void Settings::setPrivacyEntries(const QList<PrivacyEntry> &entries)
+{
+    if (entries.isEmpty()) {
+        m_settings.remove(QStringLiteral("privacy/entries"));
+        m_settings.sync();
+        return;
+    }
+    QJsonArray array;
+    QSet<QString> seenIds;
+    for (const PrivacyEntry &entry : entries) {
+        const QString id = entry.id.trimmed();
+        if (id.isEmpty() || entry.filePath.trimmed().isEmpty() || seenIds.contains(id))
+            continue;
+        seenIds.insert(id);
+        QJsonObject object;
+        object.insert(QStringLiteral("id"), id);
+        object.insert(QStringLiteral("filePath"), entry.filePath.trimmed());
+        object.insert(QStringLiteral("shortcut"),
+                      entry.shortcut.toString(QKeySequence::PortableText));
+        object.insert(QStringLiteral("progress"), qBound(0.0, entry.progress, 1.0));
+        array.append(object);
+    }
+    if (array.isEmpty())
+        m_settings.remove(QStringLiteral("privacy/entries"));
+    else
+        m_settings.setValue(QStringLiteral("privacy/entries"),
+                            QString::fromUtf8(QJsonDocument(array).toJson(QJsonDocument::Compact)));
+    m_settings.sync();
+}
+
+void Settings::setPrivacyProgress(const QString &id, double progress)
+{
+    QList<PrivacyEntry> entries = privacyEntries();
+    bool changed = false;
+    const double clamped = qBound(0.0, progress, 1.0);
+    for (PrivacyEntry &entry : entries) {
+        if (entry.id != id)
+            continue;
+        if (qFuzzyCompare(entry.progress + 1.0, clamped + 1.0))
+            return;
+        entry.progress = clamped;
+        changed = true;
+        break;
+    }
+    if (changed)
+        setPrivacyEntries(entries);
 }
 
 bool Settings::dockAtEdges() const

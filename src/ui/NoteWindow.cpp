@@ -4,6 +4,7 @@
 #include "NoteEditor.h"
 #include "NoteTopBar.h"
 #include "EditorToolBar.h"
+#include "PrivacyView.h"
 #include "ReminderPopup.h"
 #include "Theme.h"
 #include "controller/AiController.h"
@@ -31,6 +32,7 @@
 #include <QScreen>
 #include <QShortcut>
 #include <QSlider>
+#include <QStackedWidget>
 #include <QTextList>
 #include <QVBoxLayout>
 #include <QWidgetAction>
@@ -140,8 +142,19 @@ void NoteWindow::buildUi()
     editorLayout->setContentsMargins(50, 18, 50, 6);
     editorLayout->setSpacing(0);
 
-    m_editor = new NoteEditor(editorWrap);
-    editorLayout->addWidget(m_editor, 1);
+    m_editorStack = new QStackedWidget(editorWrap);
+    m_editorStack->setObjectName(QStringLiteral("noteEditorStack"));
+    m_editorStack->setStyleSheet(QStringLiteral("QStackedWidget { background: transparent; }"));
+    m_editor = new NoteEditor(m_editorStack);
+    m_privacyView = new PrivacyView(m_editorStack);
+    m_editorStack->addWidget(m_editor);
+    m_editorStack->addWidget(m_privacyView);
+    m_editorStack->setCurrentWidget(m_editor);
+    editorLayout->addWidget(m_editorStack, 1);
+    connect(m_privacyView, &PrivacyView::progressChanged, this, [this](double progress) {
+        if (m_privacyActive)
+            emit privacyProgressChanged(progress);
+    });
 
     m_reminderLabel = new QLabel(editorWrap);
     m_reminderLabel->setStyleSheet(QStringLiteral("color: #8A8A8A; font-size: 10px;"));
@@ -162,6 +175,8 @@ void NoteWindow::buildUi()
 void NoteWindow::connectSignals()
 {
     connect(m_topBar, &NoteTopBar::colorSelected, this, [this](NoteColor color) {
+        if (m_privacyActive)
+            return;
         m_note.color = color;
         m_note.customColor.clear();
         applyColor();
@@ -169,19 +184,27 @@ void NoteWindow::connectSignals()
     });
     connect(m_topBar, &NoteTopBar::newNoteRequested, this, &NoteWindow::newNoteRequested);
     connect(m_topBar, &NoteTopBar::pinToggled, this, [this](bool pinned) {
+        if (m_privacyActive)
+            return;
         m_note.pinned = pinned;
         applyPinned();
         saveNow();
     });
     connect(m_topBar, &NoteTopBar::reminderRequested, this, &NoteWindow::showReminderPopup);
     connect(m_topBar, &NoteTopBar::storeRequested, this, [this] {
+        if (m_privacyActive)
+            return;
         emit storeRequested(m_note.id);
     });
     connect(m_topBar, &NoteTopBar::collapseRequested, this, [this] {
+        if (m_privacyActive)
+            return;
         emit collapseRequested(m_note.id);
     });
     connect(m_topBar, &NoteTopBar::appearanceRequested, this, &NoteWindow::showMoreMenu);
     connect(m_topBar, &NoteTopBar::copyMarkdownRequested, this, [this] {
+        if (m_privacyActive)
+            return;
         QApplication::clipboard()->setText(m_editor->noteMarkdown());
         emit markdownCopied();
     });
@@ -207,7 +230,10 @@ void NoteWindow::connectSignals()
     });
 
     connect(m_editor, &NoteEditor::contentChanged, this, &NoteWindow::scheduleSave);
-    connect(m_editor, &NoteEditor::editRequested, this, [this] { setEditing(true); });
+    connect(m_editor, &NoteEditor::editRequested, this, [this] {
+        if (!m_privacyActive)
+            setEditing(true);
+    });
     connect(m_editor, &NoteEditor::editFinished, this, [this] {
         // Escape leaves edit mode and then bubbles to NoteWindow::keyPressEvent
         // to collapse the note; collapse snapshots memory without saving.
@@ -245,14 +271,21 @@ void NoteWindow::connectSignals()
     });
     connect(m_editor, &NoteEditor::imageInsertRequested, this, &NoteWindow::insertImageFromDialog);
 
-    connect(m_toolBar, &EditorToolBar::insertMenuRequested, m_editor, &NoteEditor::openInsertMenu);
+    connect(m_toolBar, &EditorToolBar::insertMenuRequested, this, [this] {
+        if (!m_privacyActive)
+            m_editor->openInsertMenu();
+    });
     connect(m_toolBar, &EditorToolBar::alignmentRequested, this, [this](Qt::Alignment alignment) {
+        if (m_privacyActive)
+            return;
         m_editor->setTextAlignment(alignment);
         updateFormatState();
         scheduleSave();
     });
     connect(m_toolBar, &EditorToolBar::tableActionRequested, this,
             [this](EditorToolBar::TableAction action) {
+                if (m_privacyActive)
+                    return;
                 switch (action) {
                 case EditorToolBar::TableAction::Insert: m_editor->insertTable(3, 3); break;
                 case EditorToolBar::TableAction::AddRowAfter: m_editor->addTableRowAfter(); break;
@@ -265,12 +298,19 @@ void NoteWindow::connectSignals()
                 updateFormatState();
                 scheduleSave();
             });
-    connect(m_toolBar, &EditorToolBar::highlightRequested, m_editor, &NoteEditor::setHighlight);
+    connect(m_toolBar, &EditorToolBar::highlightRequested, this, [this](const QColor &color) {
+        if (!m_privacyActive)
+            m_editor->setHighlight(color);
+    });
     connect(m_toolBar, &EditorToolBar::textColorRequested, this, [this](const QColor &color) {
+        if (m_privacyActive)
+            return;
         m_editor->setTextColor(color);
         scheduleSave();
     });
     connect(m_toolBar, &EditorToolBar::actionTriggered, this, [this](EditorToolBar::Action action) {
+        if (m_privacyActive)
+            return;
         switch (action) {
         case EditorToolBar::Action::InsertMenu: m_editor->openInsertMenu(); break;
         case EditorToolBar::Action::Bold: m_editor->toggleBold(); break;
@@ -325,8 +365,10 @@ void NoteWindow::connectSignals()
             [this] { triggerAiAction(AiAction::TranslateExplain); });
     m_saveShortcut = new QShortcut(QKeySequence(QStringLiteral("Ctrl+S")), this);
     m_saveShortcut->setContext(Qt::WindowShortcut);
-    connect(m_saveShortcut, &QShortcut::activated, this,
-            [this] { emit manualSaveRequested(m_note.id); });
+    connect(m_saveShortcut, &QShortcut::activated, this, [this] {
+        if (!m_privacyActive)
+            emit manualSaveRequested(m_note.id);
+    });
 
     m_aiPopup = new AiResultPopup(this);
     m_aiPopup->setNoteColor(m_note.color, m_note.customColor);
@@ -419,7 +461,7 @@ void NoteWindow::restoreNoteFocus()
 
 void NoteWindow::triggerAiAction(AiAction action)
 {
-    if (!m_editor || !m_aiPopup)
+    if (!m_editor || !m_aiPopup || m_privacyActive)
         return;
     if (m_aiRequestId != 0 || (m_aiPopup->isVisible() && m_aiPopup->isLoading()))
         cancelAiRequest();
@@ -538,6 +580,7 @@ void NoteWindow::setDefaultFontFamily(const QString &family)
     m_defaultFontFamily = family;
     if (m_editor)
         m_editor->setDefaultFontFamily(family);
+    applyPrivacyStyle();
 }
 
 void NoteWindow::setSaveState(const QString &state)
@@ -587,6 +630,8 @@ void NoteWindow::flushSave()
 
 void NoteWindow::showReminderPopup()
 {
+    if (m_privacyActive)
+        return;
     m_reminderPopup->setReminder(m_note.reminderAt);
     m_reminderPopup->showFor(this);
 }
@@ -599,11 +644,109 @@ void NoteWindow::setReminder(const QDateTime &dateTime, bool fired)
     m_topBar->setReminderActive(dateTime.isValid());
 }
 
+bool NoteWindow::showPrivacyContent(const QString &text, PrivacyFormat format, double progress)
+{
+    if (!m_editor || !m_privacyView || !m_editorStack)
+        return false;
+    if (m_privacyActive)
+        hidePrivacyContent();
+    cancelAiRequest();
+    if (m_reminderPopup)
+        m_reminderPopup->hide();
+    // Close editor-owned transient UI (slash menu, find bar) without emitting
+    // any content changes or persisting the note.
+    m_editor->setEditing(false);
+    if (m_topBar)
+        m_topBar->setEnabled(false);
+    if (m_toolBar)
+        m_toolBar->setEnabled(false);
+    m_editor->setEnabled(false);
+    applyPrivacyStyle();
+    m_privacyView->setContent(text, format);
+    m_privacyView->setProgress(progress);
+    m_editorStack->setCurrentWidget(m_privacyView);
+    m_privacyActive = true;
+    m_privacyView->setFocus();
+    return true;
+}
+
+bool NoteWindow::showPrivacyFile(const QString &filePath, double progress, QString *error)
+{
+    if (!m_editor || !m_privacyView || !m_editorStack)
+        return false;
+    if (m_privacyActive)
+        hidePrivacyContent();
+    cancelAiRequest();
+    if (m_reminderPopup)
+        m_reminderPopup->hide();
+    m_editor->setEditing(false);
+    applyPrivacyStyle();
+    QString loadError;
+    if (!m_privacyView->setChunkedFile(filePath, progress, &loadError)) {
+        if (error)
+            *error = loadError;
+        m_editor->setEditing(m_editing);
+        if (m_editing)
+            m_editor->setFocus();
+        else
+            m_editor->clearFocus();
+        return false;
+    }
+    if (m_topBar)
+        m_topBar->setEnabled(false);
+    if (m_toolBar)
+        m_toolBar->setEnabled(false);
+    m_editor->setEnabled(false);
+    m_editorStack->setCurrentWidget(m_privacyView);
+    m_privacyActive = true;
+    m_privacyView->setFocus();
+    return true;
+}
+
+double NoteWindow::hidePrivacyContent()
+{
+    if (!m_privacyActive)
+        return privacyProgress();
+    if (m_privacyView)
+        m_privacyView->flushProgress();
+    const double progress = privacyProgress();
+    m_privacyActive = false;
+    if (m_topBar)
+        m_topBar->setEnabled(true);
+    if (m_toolBar)
+        m_toolBar->setEnabled(true);
+    if (m_editor)
+        m_editor->setEnabled(true);
+    if (m_editorStack && m_editor) {
+        m_editorStack->setCurrentWidget(m_editor);
+        m_editor->setEditing(m_editing);
+        if (m_editing)
+            m_editor->setFocus();
+        else
+            m_editor->clearFocus();
+    }
+    return progress;
+}
+
+double NoteWindow::privacyProgress() const
+{
+    return m_privacyView ? m_privacyView->progress() : 0.0;
+}
+
+void NoteWindow::applyPrivacyStyle()
+{
+    if (!m_privacyView || !m_editor)
+        return;
+    m_privacyView->applyNoteStyle(Theme::notePalette(m_note.color, m_note.customColor),
+                                  m_editor->font());
+}
+
 void NoteWindow::applyColor()
 {
     m_topBar->setNoteColor(m_note.color, m_note.customColor);
     m_toolBar->setNoteColor(m_note.color, m_note.customColor);
     m_editor->setNoteColor(m_note.color, m_note.customColor);
+    applyPrivacyStyle();
     if (m_aiPopup)
         m_aiPopup->setNoteColor(m_note.color, m_note.customColor);
     if (m_reminderLabel) {
@@ -723,6 +866,10 @@ void NoteWindow::paintEvent(QPaintEvent *)
 
 void NoteWindow::closeEvent(QCloseEvent *event)
 {
+    if (m_privacyActive) {
+        const double progress = hidePrivacyContent();
+        emit privacyInterrupted(progress);
+    }
     if (m_aiRequestId != 0 || (m_aiPopup && m_aiPopup->isVisible()))
         cancelAiRequest();
     if (!m_allowClose) {
@@ -739,6 +886,10 @@ void NoteWindow::closeEvent(QCloseEvent *event)
 
 void NoteWindow::hideEvent(QHideEvent *event)
 {
+    if (m_privacyActive) {
+        const double progress = hidePrivacyContent();
+        emit privacyInterrupted(progress);
+    }
     cancelAiRequest();
     QWidget::hideEvent(event);
 }
@@ -964,6 +1115,7 @@ void NoteWindow::applyFontSize()
         m_editor->setBaseFontPointSize(m_note.fontPointSize);
         m_editor->setNoteFontFamily(m_note.fontFamily);
     }
+    applyPrivacyStyle();
     updateFormatState();
 }
 
@@ -987,6 +1139,8 @@ void NoteWindow::insertImageFromDialog()
 
 void NoteWindow::showMoreMenu()
 {
+    if (m_privacyActive)
+        return;
     QMenu menu(this);
     menu.setStyleSheet(QStringLiteral(
         "QMenu { background: #FFFDF7; border: 1px solid rgba(0,0,0,0.12); border-radius: 9px; padding: 6px; }"

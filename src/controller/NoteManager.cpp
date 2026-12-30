@@ -474,6 +474,26 @@ NoteWindow *NoteManager::createWindow(Note &note)
         m_toast->showMessage(QStringLiteral("已复制markdown格式到粘贴板"), QString(), anchor);
     });
     connect(window, &NoteWindow::newNoteRequested, this, [this] { showNewNoteDialog(); });
+    connect(window, &NoteWindow::windowActivated, this, [this](const QString &id) {
+        m_lastActiveNoteId = id;
+    });
+    connect(window, &NoteWindow::privacyProgressChanged, this, [this, window](double progress) {
+        if (m_privacyErrorPlaceholder)
+            return;
+        if (m_privacyWindow == window && !m_activePrivacyId.isEmpty())
+            m_settings->setPrivacyProgress(m_activePrivacyId, progress);
+    });
+    connect(window, &NoteWindow::privacyInterrupted, this, [this, window](double progress) {
+        if (m_privacyWindow != window || m_activePrivacyId.isEmpty())
+            return;
+        const QString entryId = m_activePrivacyId;
+        const bool errorPlaceholder = m_privacyErrorPlaceholder;
+        m_activePrivacyId.clear();
+        m_privacyWindow.clear();
+        m_privacyErrorPlaceholder = false;
+        if (!errorPlaceholder)
+            m_settings->setPrivacyProgress(entryId, progress);
+    });
     connect(window, &NoteWindow::reminderChanged, this, [this](const QString &id, const QDateTime &dateTime) {
         if (Note *stored = findNote(id)) {
             stored->reminderAt = dateTime;
@@ -851,6 +871,7 @@ void NoteManager::hideAll()
 {
     if (m_cloudRestoreInProgress)
         return;
+    endActivePrivacy();
     for (Note &note : m_notes) {
         if (!note.inLibrary || note.dockEdge != DockEdge::None) {
             if (!note.hidden) {
@@ -902,6 +923,7 @@ void NoteManager::showLibrary()
 
 void NoteManager::showPreferences()
 {
+    endActivePrivacy();
     if (!m_preferencesWindow) {
         m_preferencesWindow = new PreferencesWindow;
         m_preferencesWindow->setShortcuts(m_settings->newShortcut(),
@@ -941,6 +963,23 @@ void NoteManager::showPreferences()
                 [this](const QKeySequence &shortcut) {
                     m_settings->setFeatureCenterShortcut(shortcut);
                     emit featureCenterShortcutChanged(shortcut);
+                });
+        connect(m_preferencesWindow, &PreferencesWindow::privacyEntriesChanged, this,
+                [this](const QList<PrivacyEntry> &entries) {
+                    // Preferences may hold progress values loaded before a reveal;
+                    // keep the latest stored progress for existing entries.
+                    QList<PrivacyEntry> merged = entries;
+                    const QList<PrivacyEntry> stored = m_settings->privacyEntries();
+                    for (PrivacyEntry &entry : merged) {
+                        for (const PrivacyEntry &existing : stored) {
+                            if (existing.id == entry.id) {
+                                entry.progress = existing.progress;
+                                break;
+                            }
+                        }
+                    }
+                    m_settings->setPrivacyEntries(merged);
+                    emit privacyShortcutsChanged();
                 });
         connect(m_preferencesWindow, &PreferencesWindow::aiSelectionChanged, this,
                 [this](const QString &provider, const QString &model) {
@@ -1088,6 +1127,7 @@ void NoteManager::showPreferences()
                     m_settings->setAutoCheckUpdates(enabled);
                 });
     }
+    m_preferencesWindow->setPrivacyEntries(m_settings->privacyEntries());
     m_preferencesWindow->setShortcuts(m_settings->newShortcut(),
                                       m_settings->showAllShortcut(),
                                       m_settings->hideAllShortcut());
@@ -2007,6 +2047,7 @@ void NoteManager::quit()
     if (m_quitting)
         return;
     m_quitting = true;
+    endActivePrivacy();
     for (NoteWindow *window : m_windows) {
         window->setAllowClose(true);
         window->flushSave();
@@ -2319,6 +2360,104 @@ void NoteManager::reloadAfterCloudRestore()
     if (m_preferencesWindow)
         m_preferencesWindow->setLibraryNotes(libraryNotes());
     updateMemoryStatus();
+}
+
+NoteWindow *NoteManager::privacyTargetWindow() const
+{
+    if (auto *active = qobject_cast<NoteWindow *>(QApplication::activeWindow())) {
+        if (active->isVisible() && m_windows.values().contains(active))
+            return active;
+    }
+    if (NoteWindow *last = m_windows.value(m_lastActiveNoteId)) {
+        if (last->isVisible())
+            return last;
+    }
+    for (NoteWindow *window : m_windows) {
+        if (window && window->isVisible())
+            return window;
+    }
+    return nullptr;
+}
+
+bool NoteManager::beginPrivacyReveal(const QString &entryId)
+{
+    if (entryId.isEmpty() || !m_activePrivacyId.isEmpty())
+        return false;
+    const QList<PrivacyEntry> entries = m_settings->privacyEntries();
+    const PrivacyEntry *entry = nullptr;
+    for (const PrivacyEntry &candidate : entries) {
+        if (candidate.id == entryId) {
+            entry = &candidate;
+            break;
+        }
+    }
+    if (!entry)
+        return false;
+    NoteWindow *window = privacyTargetWindow();
+    if (!window)
+        return false;
+    PrivacyFormat format = PrivacyFormat::PlainText;
+    qint64 byteSize = 0;
+    QString error;
+    bool placeholder = false;
+    QString text;
+    if (!PrivacyContent::inspect(entry->filePath, &format, &byteSize, &error)) {
+        qWarning() << "DNote: privacy content unavailable:" << error;
+        placeholder = true;
+    } else if (byteSize <= PrivacyContent::InlineLimitBytes) {
+        if (!PrivacyContent::load(entry->filePath, &format, &text, &error)) {
+            qWarning() << "DNote: privacy content unavailable:" << error;
+            placeholder = true;
+        }
+    }
+    if (placeholder) {
+        // Fail closed for privacy: never leave the note exposed when the boss
+        // key is held; show an error placeholder instead.
+        format = PrivacyFormat::PlainText;
+        text = QStringLiteral("隐私内容不可用：%1\n\n请检查 功能中心 → 快捷键 → 隐私内容（老板键） 中的文件路径。")
+                   .arg(error);
+    }
+    const double restoreProgress = placeholder ? 0.0 : entry->progress;
+    if (!placeholder && byteSize > PrivacyContent::InlineLimitBytes) {
+        if (!window->showPrivacyFile(entry->filePath, restoreProgress, &error)) {
+            qWarning() << "DNote: privacy content unavailable:" << error;
+            placeholder = true;
+            text = QStringLiteral("隐私内容不可用：%1\n\n请检查 功能中心 → 快捷键 → 隐私内容（老板键） 中的文件路径。")
+                       .arg(error);
+            if (!window->showPrivacyContent(text, PrivacyFormat::PlainText, 0.0))
+                return false;
+        }
+    } else if (!window->showPrivacyContent(text, format, restoreProgress)) {
+        return false;
+    }
+    m_activePrivacyId = entryId;
+    m_privacyWindow = window;
+    m_privacyErrorPlaceholder = placeholder;
+    return true;
+}
+
+void NoteManager::endPrivacyReveal(const QString &entryId)
+{
+    if (m_activePrivacyId.isEmpty() || m_activePrivacyId != entryId)
+        return;
+    endActivePrivacy();
+}
+
+void NoteManager::endActivePrivacy()
+{
+    if (m_activePrivacyId.isEmpty())
+        return;
+    const QString entryId = m_activePrivacyId;
+    NoteWindow *window = m_privacyWindow;
+    const bool errorPlaceholder = m_privacyErrorPlaceholder;
+    m_activePrivacyId.clear();
+    m_privacyWindow.clear();
+    m_privacyErrorPlaceholder = false;
+    if (window && window->isPrivacyActive()) {
+        const double progress = window->hidePrivacyContent();
+        if (!errorPlaceholder)
+            m_settings->setPrivacyProgress(entryId, progress);
+    }
 }
 
 void NoteManager::handleCommand(const QString &command)

@@ -2,6 +2,7 @@
 
 #include "ai/OpenCodeConfig.h"
 #include "model/Note.h"
+#include "model/PrivacyContent.h"
 #include "sync/CloudSyncState.h"
 
 #include <QKeySequence>
@@ -17,6 +18,7 @@ class LibraryWindow;
 class QPushButton;
 class QProgressBar;
 class QStackedWidget;
+class QVBoxLayout;
 
 /**
  * @brief Preferences window for shortcuts and local data.
@@ -46,6 +48,16 @@ public:
      * @brief Populates the global feature center shortcut editor.
      */
     void setFeatureCenterShortcut(const QKeySequence &shortcut);
+
+    /**
+     * @brief Populates the boss-key privacy content entries without emitting changes.
+     */
+    void setPrivacyEntries(const QList<PrivacyEntry> &entries);
+
+    /**
+     * @brief Adds one privacy entry, usually after the file chooser picks a file.
+     */
+    void addPrivacyEntry(const QString &filePath, const QKeySequence &shortcut = QKeySequence());
 
     /**
      * @brief Updates the active/library counts on the data page.
@@ -200,6 +212,11 @@ signals:
      * @brief Emitted when the global feature center shortcut changes.
      */
     void featureCenterShortcutChanged(const QKeySequence &shortcut);
+
+    /**
+     * @brief Emitted when privacy entries are added, removed or edited.
+     */
+    void privacyEntriesChanged(const QList<PrivacyEntry> &entries);
 
     /**
      * @brief Emitted when the user asks to open the data directory.
@@ -427,6 +444,26 @@ private:
     QWidget *buildUpdatePage();
 
     /**
+     * @brief Appends the boss-key privacy content section to the shortcuts page.
+     */
+    void appendPrivacySection(QVBoxLayout *layout, QWidget *page);
+
+    /**
+     * @brief Rebuilds the privacy entry rows from m_privacyEntries.
+     */
+    void rebuildPrivacyRows();
+
+    /**
+     * @brief Emits the current privacy entries.
+     */
+    void emitPrivacyEntries();
+
+    /**
+     * @brief Returns active shortcut sequences that privacy shortcuts must avoid.
+     */
+    QList<QKeySequence> privacyShortcutSequences(const QString &excludeId = QString()) const;
+
+    /**
      * @brief Enables cloud buttons and fields according to busy/logged-in state.
      */
     void updateCloudActionState();
@@ -523,6 +560,10 @@ private:
     QPushButton *m_defaultFontButton = nullptr;
     QPushButton *m_resetFontButton = nullptr;
     QString m_defaultFontFamily;
+    QList<PrivacyEntry> m_privacyEntries;
+    QVBoxLayout *m_privacyListLayout = nullptr;
+    QLabel *m_privacyEmptyLabel = nullptr;
+    QList<QKeySequenceEdit *> m_privacyShortcutEdits;
     QKeySequence m_acceptedNew;
     QKeySequence m_acceptedShowAll;
     QKeySequence m_acceptedHideAll;

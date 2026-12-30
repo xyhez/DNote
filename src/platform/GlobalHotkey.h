@@ -51,6 +51,18 @@ signals:
      * @param action Logical action name such as "new" or "toggle".
      */
     void triggered(const QString &action);
+
+    /**
+     * @brief Emitted on the initial press of a registered shortcut, ignoring auto-repeat.
+     * @param action Logical action name such as "new" or "toggle".
+     */
+    void pressed(const QString &action);
+
+    /**
+     * @brief Emitted when a held registered shortcut is released.
+     * @param action Logical action name such as "new" or "toggle".
+     */
+    void released(const QString &action);
 };
 
 /**

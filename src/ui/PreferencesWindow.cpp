@@ -9,7 +9,10 @@
 #include <QButtonGroup>
 #include <QCheckBox>
 #include <QComboBox>
+#include <QCursor>
 #include <QDebug>
+#include <QFileDialog>
+#include <QFileInfo>
 #include <QFrame>
 #include <QFontDialog>
 #include <QHBoxLayout>
@@ -29,6 +32,7 @@
 #include <QStackedWidget>
 #include <QTimer>
 #include <QToolTip>
+#include <QUuid>
 #include <QVBoxLayout>
 #include <QWindow>
 
@@ -292,6 +296,25 @@ QString shortcutRejectMessage(const QKeySequence &sequence)
 {
     if (!sequence.isEmpty() && !hasRequiredShortcutModifier(sequence)) {
         return QStringLiteral("快捷键至少需要 Ctrl/Alt/Meta 修饰键，或使用 F1–F12");
+    }
+    return QStringLiteral("该快捷键已被其他功能占用");
+}
+
+// Boss-key privacy shortcuts may also use Shift-only combinations such as
+// Shift+I; global one-shot shortcuts keep the stricter Ctrl/Alt/Meta rule.
+bool hasPrivacyShortcutModifier(const QKeySequence &sequence)
+{
+    if (hasRequiredShortcutModifier(sequence))
+        return true;
+    if (sequence.isEmpty() || sequence.count() != 1)
+        return false;
+    return sequence[0].keyboardModifiers().testFlag(Qt::ShiftModifier);
+}
+
+QString privacyShortcutRejectMessage(const QKeySequence &sequence)
+{
+    if (!sequence.isEmpty() && !hasPrivacyShortcutModifier(sequence)) {
+        return QStringLiteral("快捷键至少需要 Ctrl/Alt/Shift/Meta 修饰键，或使用 F1–F12");
     }
     return QStringLiteral("该快捷键已被其他功能占用");
 }
@@ -879,6 +902,7 @@ QWidget *PreferencesWindow::buildShortcutsPage()
             &PreferencesWindow::emitFeatureCenterShortcut);
 
     layout->addWidget(card);
+    appendPrivacySection(layout, page);
 
     auto *bottom = new QHBoxLayout;
     bottom->addStretch(1);
@@ -888,12 +912,34 @@ QWidget *PreferencesWindow::buildShortcutsPage()
         "QPushButton { border: none; background: transparent; color: #9A9A9A; "
         "padding: 6px 10px; }"
         "QPushButton:hover { color: #EDEDED; }"));
-    connect(restore, &QPushButton::clicked, this, [this] {
-        setShortcuts(QKeySequence(QStringLiteral("Alt+1")),
-                     QKeySequence(QStringLiteral("Alt+2")),
-                     QKeySequence(QStringLiteral("Alt+3")));
-        setRecallShortcut(QKeySequence(QStringLiteral("Ctrl+I")));
-        setFeatureCenterShortcut(QKeySequence(QStringLiteral("Alt+6")));
+    connect(restore, &QPushButton::clicked, this, [this, restore] {
+        const QKeySequence defaultNew(QStringLiteral("Alt+1"));
+        const QKeySequence defaultShowAll(QStringLiteral("Alt+2"));
+        const QKeySequence defaultHideAll(QStringLiteral("Alt+3"));
+        const QKeySequence defaultRecall(QStringLiteral("Ctrl+I"));
+        const QKeySequence defaultFeatureCenter(QStringLiteral("Alt+6"));
+        const QKeySequence defaultAiTranslate(QStringLiteral("Alt+4"));
+        const QKeySequence defaultAiExplain(QStringLiteral("Alt+5"));
+        const QList<QKeySequence> defaults{defaultNew, defaultShowAll, defaultHideAll,
+                                           defaultRecall, defaultFeatureCenter,
+                                           defaultAiTranslate, defaultAiExplain};
+        bool privacyChanged = false;
+        for (PrivacyEntry &entry : m_privacyEntries) {
+            if (!entry.shortcut.isEmpty() && defaults.contains(entry.shortcut)) {
+                entry.shortcut = QKeySequence();
+                privacyChanged = true;
+            }
+        }
+        if (privacyChanged) {
+            rebuildPrivacyRows();
+            emitPrivacyEntries();
+            QToolTip::showText(restore->mapToGlobal(QPoint(0, restore->height())),
+                               QStringLiteral("已清除与默认快捷键冲突的隐私快捷键"),
+                               restore);
+        }
+        setShortcuts(defaultNew, defaultShowAll, defaultHideAll);
+        setRecallShortcut(defaultRecall);
+        setFeatureCenterShortcut(defaultFeatureCenter);
         emit restoreDefaultsRequested();
     });
     bottom->addWidget(restore);
@@ -901,6 +947,250 @@ QWidget *PreferencesWindow::buildShortcutsPage()
     layout->addLayout(bottom);
     layout->addStretch(1);
     return page;
+}
+
+void PreferencesWindow::appendPrivacySection(QVBoxLayout *layout, QWidget *page)
+{
+    layout->addWidget(sectionTitle(QStringLiteral("隐私内容（老板键）"), page));
+
+    auto *description = new QLabel(
+        QStringLiteral("按住快捷键时，在当前便签的编辑区域显示准备好的 .txt 或 .md 内容，"
+                       "松开后恢复原便签；每个条目会记住上次的阅读进度。"),
+        page);
+    description->setWordWrap(true);
+    description->setStyleSheet(kRowDescStyle);
+    layout->addWidget(description);
+
+    auto *card = makeSettingsCard(page);
+    auto *cardLayout = new QVBoxLayout(card);
+    cardLayout->setContentsMargins(0, 8, 0, 8);
+    cardLayout->setSpacing(0);
+
+    m_privacyEmptyLabel = new QLabel(
+        QStringLiteral("尚未添加隐私内容。点击下方“添加隐私内容”选择本地 .txt 或 .md 文件。"),
+        card);
+    m_privacyEmptyLabel->setObjectName(QStringLiteral("privacyEmptyLabel"));
+    m_privacyEmptyLabel->setWordWrap(true);
+    m_privacyEmptyLabel->setStyleSheet(kRowDescStyle);
+    m_privacyEmptyLabel->setContentsMargins(20, 10, 20, 10);
+    cardLayout->addWidget(m_privacyEmptyLabel);
+
+    m_privacyListLayout = new QVBoxLayout;
+    m_privacyListLayout->setContentsMargins(0, 0, 0, 0);
+    m_privacyListLayout->setSpacing(0);
+    cardLayout->addLayout(m_privacyListLayout);
+    layout->addWidget(card);
+
+    auto *addButton = actionButton(QStringLiteral("添加隐私内容"),
+                                   QStringLiteral("addPrivacyButton"));
+    connect(addButton, &QPushButton::clicked, this, [this] {
+        const QString file = QFileDialog::getOpenFileName(
+            this, QStringLiteral("选择隐私内容文件"), QString(),
+            QStringLiteral("文本与 Markdown (*.txt *.md *.markdown);;所有文件 (*)"));
+        if (file.isEmpty())
+            return;
+        addPrivacyEntry(file);
+    });
+    layout->addWidget(addButton, 0, Qt::AlignRight);
+}
+
+void PreferencesWindow::rebuildPrivacyRows()
+{
+    if (!m_privacyListLayout || !m_privacyEmptyLabel)
+        return;
+    while (QLayoutItem *item = m_privacyListLayout->takeAt(0)) {
+        if (QWidget *widget = item->widget()) {
+            widget->hide();
+            widget->deleteLater();
+        }
+        delete item;
+    }
+    m_privacyShortcutEdits.clear();
+    m_privacyEmptyLabel->setVisible(m_privacyEntries.isEmpty());
+
+    QWidget *parent = m_privacyEmptyLabel->parentWidget();
+    for (int index = 0; index < m_privacyEntries.size(); ++index) {
+        const PrivacyEntry entry = m_privacyEntries.at(index);
+        auto *row = new QWidget(parent);
+        row->setObjectName(QStringLiteral("privacyEntryRow_%1").arg(index));
+        row->setStyleSheet(QStringLiteral("background: transparent;"));
+        auto *rowLayout = new QHBoxLayout(row);
+        rowLayout->setContentsMargins(20, 12, 20, 12);
+        rowLayout->setSpacing(10);
+
+        QString issue;
+        if (entry.filePath.trimmed().isEmpty()) {
+            issue = QStringLiteral("未选择文件");
+        } else if (!PrivacyContent::isSupportedPath(entry.filePath)) {
+            issue = QStringLiteral("仅支持 .txt、.md、.markdown 文件");
+        } else {
+            const QFileInfo info(entry.filePath);
+            if (!info.exists() || !info.isFile())
+                issue = QStringLiteral("文件不存在");
+            else if (!info.isReadable())
+                issue = QStringLiteral("文件不可读");
+        }
+        if (issue.isEmpty() && entry.shortcut.isEmpty())
+            issue = QStringLiteral("尚未设置快捷键");
+
+        auto *block = new QWidget(row);
+        block->setStyleSheet(QStringLiteral("background: transparent;"));
+        auto *blockLayout = new QVBoxLayout(block);
+        blockLayout->setContentsMargins(0, 0, 0, 0);
+        blockLayout->setSpacing(3);
+        const QString fileName = entry.filePath.trimmed().isEmpty()
+            ? QStringLiteral("未选择文件")
+            : QFileInfo(entry.filePath).fileName();
+        auto *nameLabel = new QLabel(fileName, block);
+        nameLabel->setObjectName(QStringLiteral("privacyFileNameLabel"));
+        nameLabel->setStyleSheet(kRowTitleStyle);
+        nameLabel->setWordWrap(true);
+        blockLayout->addWidget(nameLabel);
+        auto *pathLabel = new QLabel(
+            entry.filePath + (issue.isEmpty() ? QString() : QStringLiteral("\n") + issue),
+            block);
+        pathLabel->setObjectName(QStringLiteral("privacyFileStatusLabel"));
+        pathLabel->setWordWrap(true);
+        pathLabel->setToolTip(entry.filePath);
+        pathLabel->setStyleSheet(issue.isEmpty()
+                                     ? kRowDescStyle
+                                     : QStringLiteral("color: #D98A8A; font-size: 11px;"));
+        blockLayout->addWidget(pathLabel);
+        rowLayout->addWidget(block, 1);
+
+        auto *choose = actionButton(QStringLiteral("选择文件"),
+                                    QStringLiteral("privacyChooseFileButton_%1").arg(index));
+        choose->setProperty("privacyEntryId", entry.id);
+        connect(choose, &QPushButton::clicked, this, [this, id = entry.id, path = entry.filePath] {
+            const QString file = QFileDialog::getOpenFileName(
+                this, QStringLiteral("选择隐私内容文件"), path,
+                QStringLiteral("文本与 Markdown (*.txt *.md *.markdown);;所有文件 (*)"));
+            if (file.isEmpty())
+                return;
+            for (PrivacyEntry &candidate : m_privacyEntries) {
+                if (candidate.id == id) {
+                    candidate.filePath = QFileInfo(file).absoluteFilePath();
+                    break;
+                }
+            }
+            rebuildPrivacyRows();
+            emitPrivacyEntries();
+        });
+        rowLayout->addWidget(choose);
+
+        auto *edit = makeShortcutEdit(QStringLiteral("privacyShortcutEdit_%1").arg(index));
+        edit->setProperty("privacyEntryId", entry.id);
+        edit->setFixedWidth(170);
+        edit->setKeySequence(entry.shortcut);
+        connect(edit, &QKeySequenceEdit::keySequenceChanged, this,
+                [this, id = entry.id](const QKeySequence &sequence) {
+                    if (m_updating)
+                        return;
+                    int rowIndex = -1;
+                    for (int i = 0; i < m_privacyEntries.size(); ++i) {
+                        if (m_privacyEntries.at(i).id == id) {
+                            rowIndex = i;
+                            break;
+                        }
+                    }
+                    if (rowIndex < 0)
+                        return;
+                    QKeySequenceEdit *source = nullptr;
+                    for (QKeySequenceEdit *candidate : m_privacyShortcutEdits) {
+                        if (candidate->property("privacyEntryId").toString() == id) {
+                            source = candidate;
+                            break;
+                        }
+                    }
+                    const QList<QKeySequence> busy = privacyShortcutSequences(id);
+                    if (!sequence.isEmpty()
+                        && (!hasPrivacyShortcutModifier(sequence) || busy.contains(sequence))) {
+                        const QKeySequence previous = m_privacyEntries.at(rowIndex).shortcut;
+                        m_updating = true;
+                        if (source)
+                            source->setKeySequence(previous);
+                        m_updating = false;
+                        if (source) {
+                            QToolTip::showText(
+                                source->mapToGlobal(QPoint(0, source->height())),
+                                privacyShortcutRejectMessage(sequence), source);
+                        }
+                        return;
+                    }
+                    m_privacyEntries[rowIndex].shortcut = sequence;
+                    emitPrivacyEntries();
+                });
+        m_privacyShortcutEdits.append(edit);
+        rowLayout->addWidget(edit);
+
+        auto *remove = actionButton(QStringLiteral("删除"),
+                                    QStringLiteral("privacyRemoveButton_%1").arg(index));
+        remove->setProperty("privacyEntryId", entry.id);
+        connect(remove, &QPushButton::clicked, this, [this, id = entry.id] {
+            for (int i = 0; i < m_privacyEntries.size(); ++i) {
+                if (m_privacyEntries.at(i).id == id) {
+                    m_privacyEntries.removeAt(i);
+                    break;
+                }
+            }
+            rebuildPrivacyRows();
+            emitPrivacyEntries();
+        });
+        rowLayout->addWidget(remove);
+
+        m_privacyListLayout->addWidget(row);
+        if (index + 1 < m_privacyEntries.size())
+            m_privacyListLayout->addWidget(makeSeparator(parent));
+    }
+}
+
+void PreferencesWindow::setPrivacyEntries(const QList<PrivacyEntry> &entries)
+{
+    m_updating = true;
+    m_privacyEntries = entries;
+    rebuildPrivacyRows();
+    m_updating = false;
+}
+
+void PreferencesWindow::addPrivacyEntry(const QString &filePath, const QKeySequence &shortcut)
+{
+    const QString trimmed = filePath.trimmed();
+    if (trimmed.isEmpty())
+        return;
+    if (!PrivacyContent::isSupportedPath(trimmed)) {
+        QToolTip::showText(QCursor::pos(),
+                           QStringLiteral("仅支持 .txt、.md 或 .markdown 文件"),
+                           this);
+        return;
+    }
+    PrivacyEntry entry;
+    entry.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    entry.filePath = QFileInfo(trimmed).absoluteFilePath();
+    entry.shortcut = shortcut;
+    entry.progress = 0.0;
+    m_privacyEntries.append(entry);
+    rebuildPrivacyRows();
+    emitPrivacyEntries();
+}
+
+void PreferencesWindow::emitPrivacyEntries()
+{
+    if (m_updating)
+        return;
+    emit privacyEntriesChanged(m_privacyEntries);
+}
+
+QList<QKeySequence> PreferencesWindow::privacyShortcutSequences(const QString &excludeId) const
+{
+    QList<QKeySequence> sequences{m_acceptedNew, m_acceptedShowAll, m_acceptedHideAll,
+                                  m_acceptedRecall, m_acceptedFeatureCenter,
+                                  m_acceptedAiTranslate, m_acceptedAiExplain};
+    sequences += reservedLocalShortcuts();
+    for (const PrivacyEntry &entry : m_privacyEntries) {
+        if (entry.id != excludeId && !entry.shortcut.isEmpty())
+            sequences.append(entry.shortcut);
+    }
+    return sequences;
 }
 
 QWidget *PreferencesWindow::buildCloudPage()
@@ -1444,21 +1734,29 @@ void PreferencesWindow::emitShortcuts()
     QKeySequenceEdit *conflict = nullptr;
     const QList<QKeySequence> aiShortcuts{m_acceptedAiTranslate, m_acceptedAiExplain};
     const QList<QKeySequence> localShortcuts = reservedLocalShortcuts();
+    QList<QKeySequence> privacyShortcuts;
+    for (const PrivacyEntry &entry : m_privacyEntries) {
+        if (!entry.shortcut.isEmpty())
+            privacyShortcuts.append(entry.shortcut);
+    }
     if (!newShortcut.isEmpty()
         && (!hasRequiredShortcutModifier(newShortcut) || newShortcut == showAll
             || newShortcut == hideAll || newShortcut == m_acceptedRecall
             || newShortcut == m_acceptedFeatureCenter
-            || aiShortcuts.contains(newShortcut) || localShortcuts.contains(newShortcut)))
+            || aiShortcuts.contains(newShortcut) || localShortcuts.contains(newShortcut)
+            || privacyShortcuts.contains(newShortcut)))
         conflict = m_newEdit;
     else if (!showAll.isEmpty()
              && (!hasRequiredShortcutModifier(showAll) || showAll == hideAll
                  || showAll == m_acceptedRecall || showAll == m_acceptedFeatureCenter
-                 || aiShortcuts.contains(showAll) || localShortcuts.contains(showAll)))
+                 || aiShortcuts.contains(showAll) || localShortcuts.contains(showAll)
+                 || privacyShortcuts.contains(showAll)))
         conflict = m_showAllEdit;
     else if (!hideAll.isEmpty()
              && (!hasRequiredShortcutModifier(hideAll) || hideAll == m_acceptedRecall
                  || hideAll == m_acceptedFeatureCenter
-                 || aiShortcuts.contains(hideAll) || localShortcuts.contains(hideAll)))
+                 || aiShortcuts.contains(hideAll) || localShortcuts.contains(hideAll)
+                 || privacyShortcuts.contains(hideAll)))
         conflict = m_hideAllEdit;
     if (conflict) {
         const QKeySequence rejected = conflict == m_newEdit ? newShortcut
@@ -1604,13 +1902,20 @@ void PreferencesWindow::emitAiShortcuts()
     const QList<QKeySequence> globalShortcuts{m_acceptedNew, m_acceptedShowAll,
                                               m_acceptedHideAll, m_acceptedRecall,
                                               m_acceptedFeatureCenter};
+    QList<QKeySequence> privacyShortcuts;
+    for (const PrivacyEntry &entry : m_privacyEntries) {
+        if (!entry.shortcut.isEmpty())
+            privacyShortcuts.append(entry.shortcut);
+    }
     const QList<QKeySequence> localShortcuts = reservedLocalShortcuts();
     const bool translateConflict = !translate.isEmpty()
         && (!hasRequiredShortcutModifier(translate) || translate == explain
-            || globalShortcuts.contains(translate) || localShortcuts.contains(translate));
+            || globalShortcuts.contains(translate) || localShortcuts.contains(translate)
+            || privacyShortcuts.contains(translate));
     const bool explainConflict = !explain.isEmpty()
         && (!hasRequiredShortcutModifier(explain) || explain == translate
-            || globalShortcuts.contains(explain) || localShortcuts.contains(explain));
+            || globalShortcuts.contains(explain) || localShortcuts.contains(explain)
+            || privacyShortcuts.contains(explain));
     if (translateConflict || explainConflict) {
         QKeySequenceEdit *focus = translateConflict ? m_aiTranslateEdit : m_aiExplainEdit;
         m_updating = true;
@@ -1635,10 +1940,15 @@ void PreferencesWindow::emitRecallShortcut()
     const QList<QKeySequence> reserved{m_acceptedNew, m_acceptedShowAll,
                                        m_acceptedHideAll, m_acceptedFeatureCenter,
                                        m_acceptedAiTranslate, m_acceptedAiExplain};
+    QList<QKeySequence> privacyShortcuts;
+    for (const PrivacyEntry &entry : m_privacyEntries) {
+        if (!entry.shortcut.isEmpty())
+            privacyShortcuts.append(entry.shortcut);
+    }
     const QList<QKeySequence> localShortcuts = reservedLocalShortcuts();
     if (!recall.isEmpty()
         && (!hasRequiredShortcutModifier(recall) || reserved.contains(recall)
-            || localShortcuts.contains(recall))) {
+            || localShortcuts.contains(recall) || privacyShortcuts.contains(recall))) {
         setRecallShortcut(m_acceptedRecall);
         QToolTip::showText(m_recallEdit->mapToGlobal(QPoint(0, m_recallEdit->height())),
                            shortcutRejectMessage(recall), m_recallEdit);
@@ -1656,10 +1966,16 @@ void PreferencesWindow::emitFeatureCenterShortcut()
     const QList<QKeySequence> reserved{m_acceptedNew, m_acceptedShowAll,
                                        m_acceptedHideAll, m_acceptedRecall,
                                        m_acceptedAiTranslate, m_acceptedAiExplain};
+    QList<QKeySequence> privacyShortcuts;
+    for (const PrivacyEntry &entry : m_privacyEntries) {
+        if (!entry.shortcut.isEmpty())
+            privacyShortcuts.append(entry.shortcut);
+    }
     const QList<QKeySequence> localShortcuts = reservedLocalShortcuts();
     if (!featureCenter.isEmpty()
         && (!hasRequiredShortcutModifier(featureCenter) || reserved.contains(featureCenter)
-            || localShortcuts.contains(featureCenter))) {
+            || localShortcuts.contains(featureCenter)
+            || privacyShortcuts.contains(featureCenter))) {
         setFeatureCenterShortcut(m_acceptedFeatureCenter);
         QToolTip::showText(
             m_featureCenterEdit->mapToGlobal(QPoint(0, m_featureCenterEdit->height())),

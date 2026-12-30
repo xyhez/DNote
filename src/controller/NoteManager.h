@@ -1,6 +1,7 @@
 #pragma once
 
 #include "model/Note.h"
+#include "model/PrivacyContent.h"
 #include "sync/CloudSyncState.h"
 #include "sync/CloudTypes.h"
 #include "update/UpdateTypes.h"
@@ -9,6 +10,7 @@
 #include <QKeySequence>
 #include <QList>
 #include <QObject>
+#include <QPointer>
 
 class AiController;
 class CloudSyncService;
@@ -86,6 +88,23 @@ public:
      * @brief Toggles visibility of desktop notes and open library view windows.
      */
     void toggleNotes();
+
+    /**
+     * @brief Shows one privacy entry over the active or most recently active note.
+     * @param entryId Privacy entry identifier.
+     * @return true when the privacy content became visible.
+     */
+    bool beginPrivacyReveal(const QString &entryId);
+
+    /**
+     * @brief Ends a privacy reveal when the matching shortcut is released.
+     */
+    void endPrivacyReveal(const QString &entryId);
+
+    /**
+     * @brief Ends any active privacy reveal, saving progress and restoring the editor.
+     */
+    void endActivePrivacy();
 
     /**
      * @brief Opens or raises the note library window.
@@ -266,6 +285,11 @@ signals:
     void featureCenterShortcutChanged(const QKeySequence &shortcut);
 
     /**
+     * @brief Emitted when boss-key privacy entries or shortcuts change.
+     */
+    void privacyShortcutsChanged();
+
+    /**
      * @brief Emitted when active/library counts change.
      */
     void dataCountsChanged(int active, int library);
@@ -286,6 +310,11 @@ private:
      * @brief Creates or raises the window for a note.
      */
     NoteWindow *createWindow(Note &note);
+
+    /**
+     * @brief Returns the note window that should display privacy content.
+     */
+    NoteWindow *privacyTargetWindow() const;
 
     /**
      * @brief Refreshes counts and library/preferences UI.
@@ -425,6 +454,10 @@ private:
     Toast *m_toast = nullptr;
     ReminderScheduler *m_reminderScheduler = nullptr;
     QString m_lastStoredId;
+    QString m_lastActiveNoteId;
+    QString m_activePrivacyId;
+    QPointer<NoteWindow> m_privacyWindow;
+    bool m_privacyErrorPlaceholder = false;
     bool m_creatingNote = false;
     bool m_quitting = false;
 

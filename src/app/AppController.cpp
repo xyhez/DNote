@@ -19,6 +19,8 @@ AppController::AppController(QObject *parent)
 
 AppController::~AppController()
 {
+    if (m_manager)
+        m_manager->endActivePrivacy();
     if (m_hotkey) {
         m_hotkey->stop();
         delete m_hotkey;
@@ -47,11 +49,16 @@ void AppController::start()
                 if (!m_preferencesVisible)
                     restartHotkeys();
             });
+    connect(m_manager, &NoteManager::privacyShortcutsChanged, this, [this] {
+        if (!m_preferencesVisible)
+            restartHotkeys();
+    });
     connect(m_manager, &NoteManager::preferencesVisibilityChanged, this, [this](bool visible) {
         m_preferencesVisible = visible;
         if (!m_hotkey)
             return;
         if (visible) {
+            m_manager->endActivePrivacy();
             m_hotkey->stop();
         } else {
             restartHotkeys();
@@ -71,6 +78,16 @@ void AppController::start()
 
     m_hotkey = createGlobalHotkey(this);
     connect(m_hotkey, &GlobalHotkey::triggered, this, &AppController::handleCommand);
+    connect(m_hotkey, &GlobalHotkey::pressed, this, [this](const QString &action) {
+        static const QLatin1String prefix("privacy:");
+        if (action.startsWith(prefix))
+            m_manager->beginPrivacyReveal(action.mid(prefix.size()));
+    });
+    connect(m_hotkey, &GlobalHotkey::released, this, [this](const QString &action) {
+        static const QLatin1String prefix("privacy:");
+        if (action.startsWith(prefix))
+            m_manager->endPrivacyReveal(action.mid(prefix.size()));
+    });
     restartHotkeys();
     m_manager->startMemoryExtractionOnStartup();
     QTimer::singleShot(5000, m_manager,
@@ -81,6 +98,8 @@ void AppController::restartHotkeys()
 {
     if (!m_hotkey || !m_settings)
         return;
+    if (m_manager)
+        m_manager->endActivePrivacy();
     m_hotkey->stop();
     QMap<QString, QKeySequence> bindings;
     bindings.insert(QStringLiteral("new"), m_settings->newShortcut());
@@ -88,6 +107,11 @@ void AppController::restartHotkeys()
     bindings.insert(QStringLiteral("hide-all"), m_settings->hideAllShortcut());
     bindings.insert(QStringLiteral("recall"), m_settings->recallShortcut());
     bindings.insert(QStringLiteral("preferences"), m_settings->featureCenterShortcut());
+    const QList<PrivacyEntry> privacyEntries = m_settings->privacyEntries();
+    for (const PrivacyEntry &entry : privacyEntries) {
+        if (!entry.shortcut.isEmpty())
+            bindings.insert(QStringLiteral("privacy:") + entry.id, entry.shortcut);
+    }
     if (!m_hotkey->start(bindings))
         qWarning() << "DNote: global shortcuts unavailable" << m_hotkey->lastError();
 }
@@ -95,6 +119,8 @@ void AppController::restartHotkeys()
 void AppController::handleCommand(const QString &command)
 {
     if (!m_manager)
+        return;
+    if (command.startsWith(QLatin1String("privacy:")))
         return;
     if (command == QLatin1String("about"))
         showAbout();
